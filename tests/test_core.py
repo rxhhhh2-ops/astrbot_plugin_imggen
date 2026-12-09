@@ -21,6 +21,11 @@ import fake_boot  # noqa: F401,E402  # 提供 astrbot.api.logger
 from core.breaker import ProviderBreaker  # noqa: E402
 from core.config import ProviderProfile, RuntimeSettings  # noqa: E402
 from core.limits import LimitError, UsageLimiter  # noqa: E402
+from core.profiles import (  # noqa: E402
+    DEFAULT_PROFILE_ID,
+    ProfileStoreError,
+    ProviderProfileStore,
+)
 from core.prompt import (  # noqa: E402
     build_prompt,
     join_parts,
@@ -335,6 +340,61 @@ def test_breaker():
     check(breaker.allow(key) and not breaker.snapshot(), "成功会清零失败计数")
 
 
+def test_profiles():
+    print("== 服务商线路 ==")
+    root = tempfile.mkdtemp(prefix="imggen_profiles_")
+    path = os.path.join(root, "providers.json")
+    default = ProviderProfile(
+        kind="mock", api_key="", base_url="", model="mock-1", quality="auto"
+    )
+    store = ProviderProfileStore(path)
+    check(store.active_id == DEFAULT_PROFILE_ID, "默认线路为 default")
+    rows = store.summaries(default)
+    check(len(rows) == 1 and rows[0]["builtin"], "只有内置默认线路")
+    check(store.active_profile(default).kind == "mock", "默认线路映射插件配置")
+
+    profile = ProviderProfile(
+        kind="openai",
+        api_key="sk-route-secret",
+        base_url="https://api.example.com/v1",
+        model="gpt-image-1",
+        quality="high",
+    )
+    profile_id = store.create("OpenAI 官方", profile)
+    check(store.active_id == profile_id, "新建线路自动设为当前")
+    check(os.path.isfile(path), "线路写入 providers.json")
+    check(
+        "sk-route-secret"
+        not in json.dumps(store.summaries(default), ensure_ascii=False),
+        "列表不返回密钥明文",
+    )
+    check(
+        store.active_profile(default).model == "gpt-image-1", "当前线路返回自定义配置"
+    )
+
+    store.set_active(DEFAULT_PROFILE_ID)
+    reloaded = ProviderProfileStore(path)
+    check(reloaded.active_id == DEFAULT_PROFILE_ID, "重启后当前线路保留")
+    check(len(reloaded.summaries(default)) == 2, "重启后自定义线路保留")
+    check(reloaded.find_by_name("OpenAI 官方") == profile_id, "可按名称查找线路")
+
+    try:
+        reloaded.create("OpenAI 官方", profile)
+        check(False, "重名线路应被拒绝")
+    except ProfileStoreError:
+        check(True, "重名线路被拒绝")
+
+    try:
+        reloaded.delete(DEFAULT_PROFILE_ID)
+        check(False, "默认线路不应可删除")
+    except ProfileStoreError:
+        check(True, "默认线路不可删除")
+
+    reloaded.delete(profile_id)
+    check(len(reloaded.summaries(default)) == 1, "删除自定义线路后只剩默认")
+    check(reloaded.active_id == DEFAULT_PROFILE_ID, "删除后回到默认线路")
+
+
 def test_config():
     print("== 配置 ==")
     settings = RuntimeSettings.from_mapping({})
@@ -394,6 +454,7 @@ def main():
     test_store()
     asyncio.run(_limits_case())
     test_breaker()
+    test_profiles()
     test_config()
     print(f"\n全部通过：{passed} 项")
 

@@ -486,8 +486,47 @@
     if (enabled) updateBackupHints();
   }
 
+  function profileOptions(data) {
+    return (data.profiles || []).map(function (item) {
+      return {
+        id: item.id,
+        label: item.name + " · " + item.kind + (item.active ? "（当前）" : "")
+      };
+    });
+  }
+
+  function selectedProfile(data) {
+    var id = $("set-profile").value;
+    var list = data.profiles || [];
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i].id === id) return list[i];
+    }
+    return null;
+  }
+
+  function updateProfileHint() {
+    var profile = selectedProfile(state.settings || {});
+    var hint = $("set-profile-hint");
+    var deleteButton = $("btn-profile-delete");
+    if (!profile) {
+      hint.textContent = "";
+      deleteButton.disabled = true;
+      return;
+    }
+    deleteButton.disabled = Boolean(profile.builtin);
+    if (profile.builtin) {
+      hint.textContent = "默认线路跟随插件配置里的主服务商；保存会直接修改插件配置。";
+    } else {
+      hint.textContent =
+        "线路「" + profile.name + "」· " + profile.kind + " · " +
+        (profile.has_key ? "已保存密钥 " + profile.api_key_masked : "尚未保存密钥") +
+        "。保存只修改当前选中的线路。";
+    }
+  }
+
   function fillSettingsForm(data) {
     var providers = data.providers || [];
+    fillSelect($("set-profile"), profileOptions(data), data.active_profile);
     fillSelect($("set-provider"), providers, data.provider);
     fillSelect($("set-backup-provider"), providers, data.backup_provider);
     fillSelect($("set-quality"), data.quality_options || [], data.quality);
@@ -520,7 +559,110 @@
     $("set-clear-backup-key").checked = false;
 
     updateProviderHints();
+    updateProfileHint();
     updateBackupVisibility();
+  }
+
+  async function reloadSettingsForm() {
+    var data = await apiGet("settings");
+    state.settings = data || {};
+    fillSettingsForm(state.settings);
+    return state.settings;
+  }
+
+  async function switchProfile() {
+    var button = $("btn-profile-switch");
+    var profile = selectedProfile(state.settings || {});
+    if (!profile) return;
+    button.disabled = true;
+    button.textContent = "切换中…";
+    hideSettingsError();
+    try {
+      var data = await apiPost("switch_profile", { profile_id: profile.id });
+      await reloadSettingsForm();
+      await loadState();
+      toast(
+        "已切换线路：" + (data.profile_id || profile.id) + " · " +
+          (data.provider || "") + " · " + (data.model || ""),
+        "ok"
+      );
+    } catch (err) {
+      showSettingsError("切换线路失败：" + (err && err.message ? err.message : err));
+    } finally {
+      button.disabled = false;
+      button.textContent = "切换";
+    }
+  }
+
+  function settingsPayload(extra) {
+    var payload = {
+      profile_id: $("set-profile").value,
+      profile_action: "save",
+      provider: $("set-provider").value,
+      model: $("set-model").value.trim(),
+      base_url: $("set-base-url").value.trim(),
+      api_key: $("set-api-key").value.trim(),
+      clear_api_key: $("set-clear-key").checked,
+      quality: $("set-quality").value,
+      openai_response_format: $("set-response-format").value,
+      backup_enabled: $("set-backup-enabled").checked,
+      backup_provider: $("set-backup-provider").value,
+      backup_model: $("set-backup-model").value.trim(),
+      backup_base_url: $("set-backup-base-url").value.trim(),
+      backup_api_key: $("set-backup-api-key").value.trim(),
+      clear_backup_api_key: $("set-clear-backup-key").checked,
+      default_style: $("set-default-style").value,
+      default_ratio: $("set-default-ratio").value,
+      default_images: Number($("set-default-images").value || 1)
+    };
+    if (extra) {
+      Object.keys(extra).forEach(function (key) {
+        payload[key] = extra[key];
+      });
+    }
+    return payload;
+  }
+
+  async function saveAsProfile() {
+    var name = window.prompt("新线路名称（例如：OpenAI 官方 / 智谱 / 百炼）", "");
+    name = (name || "").trim();
+    if (!name) return;
+    var button = $("btn-profile-save-as");
+    button.disabled = true;
+    hideSettingsError();
+    try {
+      var data = await apiPost(
+        "save_settings",
+        settingsPayload({ profile_action: "create", profile_name: name })
+      );
+      if (data && data.warning) toast(data.warning, "error", 9000);
+      await reloadSettingsForm();
+      await loadState();
+      toast("已保存并切换到线路：" + name, "ok");
+    } catch (err) {
+      showSettingsError("保存线路失败：" + (err && err.message ? err.message : err));
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function deleteProfile() {
+    var profile = selectedProfile(state.settings || {});
+    if (!profile || profile.builtin) return;
+    if (!window.confirm("确定删除线路「" + profile.name + "」？")) return;
+    var button = $("btn-profile-delete");
+    button.disabled = true;
+    hideSettingsError();
+    try {
+      await apiPost("delete_profile", { profile_id: profile.id });
+      await reloadSettingsForm();
+      await loadState();
+      toast("已删除线路：" + profile.name, "ok");
+    } catch (err) {
+      showSettingsError("删除线路失败：" + (err && err.message ? err.message : err));
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function openSettings() {
@@ -553,24 +695,7 @@
     button.textContent = "保存中…";
     hideSettingsError();
     try {
-      var data = await apiPost("save_settings", {
-        provider: $("set-provider").value,
-        model: $("set-model").value.trim(),
-        base_url: $("set-base-url").value.trim(),
-        api_key: $("set-api-key").value.trim(),
-        clear_api_key: $("set-clear-key").checked,
-        quality: $("set-quality").value,
-        openai_response_format: $("set-response-format").value,
-        backup_enabled: $("set-backup-enabled").checked,
-        backup_provider: $("set-backup-provider").value,
-        backup_model: $("set-backup-model").value.trim(),
-        backup_base_url: $("set-backup-base-url").value.trim(),
-        backup_api_key: $("set-backup-api-key").value.trim(),
-        clear_backup_api_key: $("set-clear-backup-key").checked,
-        default_style: $("set-default-style").value,
-        default_ratio: $("set-default-ratio").value,
-        default_images: Number($("set-default-images").value || 1)
-      });
+      var data = await apiPost("save_settings", settingsPayload());
       if (data && data.warning) {
         toast(data.warning, "error", 9000);
       } else {
@@ -699,6 +824,10 @@
     });
     $("btn-reference-clear").addEventListener("click", clearReference);
     $("set-provider").addEventListener("change", updateProviderHints);
+    $("set-profile").addEventListener("change", updateProfileHint);
+    $("btn-profile-switch").addEventListener("click", switchProfile);
+    $("btn-profile-save-as").addEventListener("click", saveAsProfile);
+    $("btn-profile-delete").addEventListener("click", deleteProfile);
     $("set-backup-provider").addEventListener("change", updateBackupHints);
     $("set-backup-enabled").addEventListener("change", updateBackupVisibility);
     $("settings-modal").addEventListener("click", function (event) {

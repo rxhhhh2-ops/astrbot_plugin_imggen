@@ -60,6 +60,7 @@ def make_plugin(**overrides):
     try:
         data_root = Path(os.environ["FAKE_IMGGEN_DATA"]) / "astrbot_plugin_imggen"
         (data_root / "usage.json").unlink()
+        (data_root / "providers.json").unlink()
     except (KeyError, FileNotFoundError, OSError):
         pass
     config = {
@@ -477,7 +478,7 @@ async def main():
     )
 
     print("== 插件页面接口 ==")
-    check(len(plugin.context.web_apis) == 9, "启动时注册了 9 个界面接口")
+    check(len(plugin.context.web_apis) == 11, "启动时注册了 11 个界面接口")
     check(
         any(
             item["route"] == "/astrbot_plugin_imggen/state"
@@ -688,6 +689,96 @@ async def main():
     check(
         bad_style["status"] == "error" and "风格" in bad_style["message"],
         "未知默认风格被拒绝",
+    )
+
+    print("== 服务商线路 ==")
+    settings_data = (await plugin.api_settings())["data"]
+    check(
+        settings_data["active_profile"] == "default"
+        and settings_data["profiles"][0]["builtin"],
+        "初始使用内置默认线路",
+    )
+
+    async def save_profile():
+        return settings_payload(
+            provider="openai",
+            model="route-model",
+            api_key="sk-route-1234",
+            profile_action="create",
+            profile_name="测试线路",
+        )
+
+    plugin._json_body = save_profile
+    created = await plugin.api_save_settings()
+    check(created["status"] == "ok", "另存为新线路成功")
+    profile_id = created["data"]["profile_id"]
+    check(profile_id.startswith("p_"), "新线路有独立 id")
+    check(plugin.settings.primary.model == "route-model", "新建后立即使用新线路")
+    check(plugin.settings.primary.api_key == "sk-route-1234", "新线路保存密钥")
+    check(plugin.config["model"] == "dall-e-3", "自定义线路不覆盖插件主配置")
+
+    async def save_profile_without_key():
+        return settings_payload(
+            provider="openai",
+            model="route-model",
+            api_key="",
+            profile_id=profile_id,
+        )
+
+    plugin._json_body = save_profile_without_key
+    await plugin.api_save_settings()
+    check(
+        plugin.settings.primary.api_key == "sk-route-1234",
+        "自定义线路空密钥时保留原值",
+    )
+
+    settings_data = (await plugin.api_settings())["data"]
+    check(len(settings_data["profiles"]) == 2, "线路列表包含默认和自定义")
+    check(
+        all(
+            "api_key" not in row or not row["api_key"]
+            for row in settings_data["profiles"]
+        ),
+        "线路列表不返回密钥明文",
+    )
+
+    async def switch_default():
+        return {"profile_id": "default"}
+
+    plugin._json_body = switch_default
+    switched = await plugin.api_switch_profile()
+    check(
+        switched["status"] == "ok" and plugin.settings.primary.kind == "openai",
+        "可切回默认线路",
+    )
+
+    async def switch_custom():
+        return {"profile_id": profile_id}
+
+    plugin._json_body = switch_custom
+    switched = await plugin.api_switch_profile()
+    check(
+        switched["status"] == "ok" and plugin.settings.primary.model == "route-model",
+        "可按 id 切回自定义线路",
+    )
+
+    event = AstrMessageEvent("画服务商 测试线路", admin=True)
+    await drive(plugin.providers_cmd, event)
+    check(any("已切换" in text for text in event.texts), "聊天命令可切换线路")
+    event = AstrMessageEvent("画服务商 测试线路", admin=False)
+    await drive(plugin.providers_cmd, event)
+    check(any("仅管理员" in text for text in event.texts), "非管理员不能切换线路")
+
+    async def delete_custom():
+        return {"profile_id": profile_id}
+
+    plugin._json_body = delete_custom
+    deleted = await plugin.api_delete_profile()
+    check(deleted["status"] == "ok", "删除自定义线路成功")
+    remaining = (await plugin.api_settings())["data"]
+    check(
+        len(remaining["profiles"]) == 1 and remaining["active_profile"] == "default",
+        "删除后回到默认线路",
     )
 
     print("== 生命周期 ==")

@@ -213,6 +213,8 @@ input[type="file"]:hover { border-color: var(--primary); }
 
 .row { display: flex; gap: 10px; }
 .row .field { min-width: 0; }
+.profile-row { align-items: end; flex-wrap: wrap; }
+.profile-row .btn { height: 38px; white-space: nowrap; }
 
 .style-hint {
   background: var(--panel-2);

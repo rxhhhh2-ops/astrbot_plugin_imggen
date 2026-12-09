@@ -24,7 +24,7 @@ import re
 import secrets
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -50,12 +50,18 @@ try:  # 作为包加载（正常安装方式）
         DEFAULT_BASE_URLS,
         DEFAULT_MODELS,
         PROVIDER_KINDS,
+        ProviderProfile,
         RuntimeSettings,
         as_bool,
         as_int,
         as_str,
     )
     from .core.limits import LimitError, UsageLimiter
+    from .core.profiles import (
+        DEFAULT_PROFILE_ID,
+        ProfileStoreError,
+        ProviderProfileStore,
+    )
     from .core.prompt import (
         build_prompt,
         join_parts,
@@ -82,12 +88,18 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
         DEFAULT_BASE_URLS,
         DEFAULT_MODELS,
         PROVIDER_KINDS,
+        ProviderProfile,
         RuntimeSettings,
         as_bool,
         as_int,
         as_str,
     )
     from core.limits import LimitError, UsageLimiter  # type: ignore
+    from core.profiles import (  # type: ignore
+        DEFAULT_PROFILE_ID,
+        ProfileStoreError,
+        ProviderProfileStore,
+    )
     from core.prompt import (  # type: ignore
         build_prompt,
         join_parts,
@@ -109,10 +121,11 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
     from core.styles import Style, StyleBook  # type: ignore
 
 PLUGIN_NAME = "astrbot_plugin_imggen"
-PLUGIN_VERSION = "1.3.4"
+PLUGIN_VERSION = "1.4.0"
 COMMAND_NAMES = ("画", "绘画", "画图", "生图", "draw", "imagine", "绘制")
 STYLE_COMMAND_NAMES = ("画风", "风格", "画风列表")
 STATUS_COMMAND_NAMES = ("画状态", "生图状态", "绘图状态")
+PROVIDER_COMMAND_NAMES = ("画服务商", "生图服务商", "画线路", "切换服务商")
 
 # 页面下载/缩略图只允许访问形如 2026-11-18/img_xxx.png 的文件
 _SAFE_IMAGE_NAME = re.compile(
@@ -132,7 +145,8 @@ USAGE = (
     "/画 <风格> <描述>         如：/画 国风水墨 山间小筑\n"
     "/画 赛博朋克 雨夜街景 --比例 16:9 --n 2\n"
     "/画风 看全部风格 · /画状态 看配额 · /画清理 清理旧图\n"
-    "/画任务 看后台任务 · /画取消 <编号|全部> 取消任务"
+    "/画任务 看后台任务 · /画取消 <编号|全部> 取消任务\n"
+    "/画服务商 查看线路 · /画服务商 <名称> 切换线路（管理员）"
 )
 
 # ---------- 工作台「设置」可编辑项 ----------
@@ -240,6 +254,7 @@ class ImageGenPlugin(Star):
         self._limiter: UsageLimiter | None = None
         self._breaker = ProviderBreaker(threshold=3, cooldown=120.0)
         self._chain: list = []
+        self._profile_store_obj: ProviderProfileStore | None = None
         self._http: object | None = None
         self._data_dir_path: Path | None = None
         self._last_cleanup = 0.0
@@ -283,12 +298,31 @@ class ImageGenPlugin(Star):
             self._data_dir_path = path
         return self._data_dir_path
 
+    def _profile_store(self) -> ProviderProfileStore:
+        if self._profile_store_obj is None:
+            self._profile_store_obj = ProviderProfileStore(
+                self._data_dir() / "providers.json"
+            )
+        return self._profile_store_obj
+
+    def _refresh_effective_settings(self) -> RuntimeSettings:
+        """把“当前线路”叠加到插件配置的主服务商上。"""
+        base = RuntimeSettings.from_mapping(self.config)
+        try:
+            primary = self._profile_store().active_profile(base.primary)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[imggen] 读取当前服务商线路失败，回退插件配置：{exc!r}")
+            primary = base.primary
+        self.settings = replace(base, primary=primary)
+        return self.settings
+
     def _ensure(self) -> None:
         """懒加载风格库/存储/限流器/服务商链。"""
         if self._styles is not None:
             self._ensure_tool_workers()
             return
         data_dir = self._data_dir()
+        self._refresh_effective_settings()
         self._styles = StyleBook(data_dir / "styles.json")
         for note in self._styles.load_notes:
             logger.info(f"[imggen] 用户风格：{note}")
@@ -1248,6 +1282,8 @@ class ImageGenPlugin(Star):
             ("state", self.api_state, ["GET"], "工作台状态"),
             ("settings", self.api_settings, ["GET"], "读取可编辑设置"),
             ("save_settings", self.api_save_settings, ["POST"], "保存服务商与默认设置"),
+            ("switch_profile", self.api_switch_profile, ["POST"], "切换服务商线路"),
+            ("delete_profile", self.api_delete_profile, ["POST"], "删除服务商线路"),
             ("generate", self.api_generate, ["POST"], "生成图片"),
             ("history", self.api_history, ["GET"], "最近生成"),
             ("thumb", self.api_thumb, ["GET"], "缩略图"),
@@ -1452,6 +1488,7 @@ class ImageGenPlugin(Star):
         self._styles = None
         self._store = None
         self._chain = []
+        self._profile_store_obj = None
         self._breaker.reset()
         self._ensure()
 
@@ -1528,17 +1565,25 @@ class ImageGenPlugin(Star):
             self._ensure()
             settings = self.settings
             book = self._stylebook()
+            store = self._profile_store()
+            base_primary = RuntimeSettings.from_mapping(self.config).primary
 
-            raw_provider = as_str(
-                _config_value(self.config, "provider", settings.primary.kind)
-            ).lower()
-            provider = (
-                raw_provider
-                if raw_provider in PROVIDER_KINDS
-                else settings.primary.kind
+            provider = settings.primary.kind
+            raw_model = settings.primary.model
+            raw_base = settings.primary.base_url
+            profiles = store.summaries(base_primary)
+            for row in profiles:
+                if row["id"] == DEFAULT_PROFILE_ID:
+                    key = base_primary.api_key
+                else:
+                    profile = store.get(row["id"])
+                    key = profile.api_key if profile is not None else ""
+                row["api_key_masked"] = _mask_secret(key)
+            active_profile = store.active_id
+            active_profile_name = next(
+                (row["name"] for row in profiles if row["id"] == active_profile),
+                "",
             )
-            raw_model = as_str(_config_value(self.config, "model", ""))
-            raw_base = as_str(_config_value(self.config, "base_url", ""))
 
             raw_backup_provider = as_str(
                 _config_value(self.config, "backup_provider", "mock")
@@ -1583,6 +1628,9 @@ class ImageGenPlugin(Star):
                     "api_key_masked": _mask_secret(settings.primary.api_key),
                     "has_api_key": bool(settings.primary.api_key),
                     "quality": settings.primary.quality or "auto",
+                    "profiles": profiles,
+                    "active_profile": active_profile,
+                    "active_profile_name": active_profile_name,
                     "openai_response_format": settings.openai_response_format,
                     "backup_enabled": as_bool(
                         _config_value(self.config, "backup_enabled", False), False
@@ -1624,6 +1672,26 @@ class ImageGenPlugin(Star):
             self._ensure()
             settings = self.settings
             book = self._stylebook()
+            store = self._profile_store()
+            base_primary = RuntimeSettings.from_mapping(self.config).primary
+            target_id = (
+                as_str(payload.get("profile_id", store.active_id)) or store.active_id
+            )
+            action = as_str(payload.get("profile_action", "save")).lower() or "save"
+            profile_name = as_str(payload.get("profile_name", ""))
+            target_profile = (
+                None if target_id == DEFAULT_PROFILE_ID else store.get(target_id)
+            )
+            if action not in ("save", "create"):
+                return self._web_err("不支持的线路操作")
+            if action == "create" and not profile_name:
+                return self._web_err("请填写新线路名称")
+            if (
+                action == "save"
+                and target_id != DEFAULT_PROFILE_ID
+                and target_profile is None
+            ):
+                return self._web_err("线路不存在，请刷新后重试")
 
             provider = as_str(payload.get("provider", settings.primary.kind)).lower()
             if provider not in PROVIDER_KINDS:
@@ -1640,6 +1708,12 @@ class ImageGenPlugin(Star):
             if len(api_key) > 500:
                 return self._web_err("API Key 过长，请检查是否粘贴了多余内容")
             clear_key = as_bool(payload.get("clear_api_key", False), False)
+            existing_key = (
+                base_primary.api_key
+                if target_id == DEFAULT_PROFILE_ID
+                else (target_profile.api_key if target_profile is not None else "")
+            )
+            effective_key = api_key or ("" if clear_key else existing_key)
 
             quality = as_str(
                 payload.get("quality", settings.primary.quality or "auto")
@@ -1693,10 +1767,6 @@ class ImageGenPlugin(Star):
             )
 
             updates = {
-                "provider": provider,
-                "model": model,
-                "base_url": base_url,
-                "quality": quality,
                 "openai_response_format": response_format,
                 "backup_enabled": backup_enabled,
                 "backup_provider": backup_provider,
@@ -1706,14 +1776,41 @@ class ImageGenPlugin(Star):
                 "default_ratio": ratio,
                 "default_images": default_images,
             }
-            if api_key:
-                updates["api_key"] = api_key
-            elif clear_key:
-                updates["api_key"] = ""
             if backup_api_key:
                 updates["backup_api_key"] = backup_api_key
             elif clear_backup_key:
                 updates["backup_api_key"] = ""
+
+            profile = ProviderProfile(
+                kind=provider,
+                api_key=effective_key,
+                base_url=base_url,
+                model=model,
+                quality=quality,
+            )
+            active_profile_id = target_id
+            try:
+                if action == "create":
+                    active_profile_id = store.create(profile_name, profile)
+                elif target_id == DEFAULT_PROFILE_ID:
+                    updates.update(
+                        {
+                            "provider": provider,
+                            "model": model,
+                            "base_url": base_url,
+                            "quality": quality,
+                        }
+                    )
+                    if api_key:
+                        updates["api_key"] = api_key
+                    elif clear_key:
+                        updates["api_key"] = ""
+                else:
+                    store.update(target_id, profile)
+                if action == "save":
+                    store.set_active(target_id)
+            except ProfileStoreError as exc:
+                return self._web_err(exc.message)
 
             try:
                 for key, value in updates.items():
@@ -1756,6 +1853,16 @@ class ImageGenPlugin(Star):
                     "model": self.settings.primary.resolved_model(),
                     "base_url": self.settings.primary.resolved_base_url(),
                     "backup": bool(self.settings.backup),
+                    "profile_id": active_profile_id,
+                    "profile_name": next(
+                        (
+                            row["name"]
+                            for row in store.summaries(base_primary)
+                            if row["id"] == active_profile_id
+                        ),
+                        "",
+                    ),
+                    "profiles": store.summaries(base_primary),
                     "default_style": self.settings.default_style,
                     "default_ratio": self.settings.default_ratio,
                     "default_images": self.settings.default_images,
@@ -1764,6 +1871,65 @@ class ImageGenPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[imggen] 保存设置失败：{exc!r}")
             return self._web_err("保存设置失败，请查看 AstrBot 日志")
+
+    async def api_switch_profile(self):
+        """切换当前使用的服务商线路。"""
+        try:
+            payload = await self._json_body()
+            self._ensure()
+            store = self._profile_store()
+            raw = as_str(
+                payload.get("profile_id")
+                or payload.get("profile")
+                or payload.get("name")
+            )
+            target = store.find_by_name(raw) if raw else None
+            if target is None:
+                return self._web_err("线路不存在，请刷新后重试")
+            try:
+                store.set_active(target)
+            except ProfileStoreError as exc:
+                return self._web_err(exc.message)
+            self._apply_reload()
+            return self._web_ok(
+                {
+                    "ready": self.settings.chain_ready(),
+                    "profile_id": target,
+                    "provider": self.settings.primary.kind,
+                    "model": self.settings.primary.resolved_model(),
+                    "base_url": self.settings.primary.resolved_base_url(),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[imggen] 切换服务商线路失败：{exc!r}")
+            return self._web_err("切换线路失败，请查看 AstrBot 日志")
+
+    async def api_delete_profile(self):
+        """删除一条自定义服务商线路。"""
+        try:
+            payload = await self._json_body()
+            self._ensure()
+            store = self._profile_store()
+            raw = as_str(payload.get("profile_id") or payload.get("profile"))
+            target = store.find_by_name(raw) if raw else None
+            if target is None:
+                return self._web_err("线路不存在，请刷新后重试")
+            try:
+                store.delete(target)
+            except ProfileStoreError as exc:
+                return self._web_err(exc.message)
+            self._apply_reload()
+            return self._web_ok(
+                {
+                    "ready": self.settings.chain_ready(),
+                    "active_profile": self._profile_store().active_id,
+                    "provider": self.settings.primary.kind,
+                    "model": self.settings.primary.resolved_model(),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[imggen] 删除服务商线路失败：{exc!r}")
+            return self._web_err("删除线路失败，请查看 AstrBot 日志")
 
     async def api_generate(self):
         try:
@@ -1999,6 +2165,18 @@ class ImageGenPlugin(Star):
             self._ensure()
             settings = self.settings
             lines = ["【绘影生图 · 状态】", f"版本：{PLUGIN_VERSION}"]
+            try:
+                store = self._profile_store()
+                rows = store.summaries(
+                    RuntimeSettings.from_mapping(self.config).primary
+                )
+                active_row = next(
+                    (row for row in rows if row["id"] == store.active_id), None
+                )
+                if active_row is not None:
+                    lines.append(f"线路：{active_row['name']}（{active_row['id']}）")
+            except Exception:  # noqa: BLE001 - 状态展示不应影响主流程
+                pass
             lines.append(
                 f"服务商：{settings.primary.describe()}"
                 f"（{'可用' if settings.primary.ready() else '未配置完整'}）"
@@ -2044,6 +2222,63 @@ class ImageGenPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[imggen] 状态查询失败：{exc!r}")
             yield event.plain_result("❌ 状态查询失败，请查看日志。")
+
+    @filter.command("画服务商", alias={"生图服务商", "画线路", "切换服务商"})
+    async def providers_cmd(self, event: AstrMessageEvent):
+        """查看或切换服务商线路：/画服务商 [名称]。"""
+        try:
+            self._ensure()
+            store = self._profile_store()
+            base_primary = RuntimeSettings.from_mapping(self.config).primary
+            rows = store.summaries(base_primary)
+            raw = strip_command(
+                self._message_text(event), PROVIDER_COMMAND_NAMES
+            ).strip()
+
+            if not raw or raw.lower() in ("列表", "list", "ls", "状态"):
+                lines = ["【绘影生图 · 服务商线路】"]
+                for row in rows:
+                    mark = "●" if row["active"] else "○"
+                    key_state = "已配密钥" if row["has_key"] else "无密钥"
+                    if row["kind"] == "mock":
+                        key_state = "离线"
+                    lines.append(
+                        f"{mark} {row['name']}（{row['id']}）· "
+                        f"{row['kind']} · {row['model'] or '默认模型'} · {key_state}"
+                    )
+                lines.append("切换：/画服务商 <名称>（管理员）")
+                yield event.plain_result("\n".join(lines))
+                return
+
+            if not self._is_admin(event):
+                yield event.plain_result("🔒 仅管理员可切换全局服务商线路。")
+                return
+            target = store.find_by_name(raw)
+            if target is None:
+                yield event.plain_result(
+                    f"没找到线路「{truncate(raw, 40)}」，发送 /画服务商 查看列表。"
+                )
+                return
+            store.set_active(target)
+            self._apply_reload()
+            active = self.settings.primary
+            active_name = next(
+                (
+                    row["name"]
+                    for row in store.summaries(base_primary)
+                    if row["id"] == target
+                ),
+                raw,
+            )
+            yield event.plain_result(
+                f"✅ 已切换到线路「{active_name}」：{active.describe()}"
+                f"（{'可用' if active.ready() else '配置不完整'}）"
+            )
+        except ProfileStoreError as exc:
+            yield event.plain_result(f"❌ {exc.message}")
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[imggen] 切换服务商线路失败：{exc!r}")
+            yield event.plain_result("❌ 切换线路失败，请查看日志。")
 
     @filter.command("画任务", alias={"生图任务", "绘图任务"})
     async def tasks_cmd(self, event: AstrMessageEvent):
@@ -2197,7 +2432,12 @@ class ImageGenPlugin(Star):
         first = re.split(r"\s+", text, maxsplit=1)[0].lower()
         if first in {
             name.lower()
-            for name in (*COMMAND_NAMES, *STYLE_COMMAND_NAMES, *STATUS_COMMAND_NAMES)
+            for name in (
+                *COMMAND_NAMES,
+                *STYLE_COMMAND_NAMES,
+                *STATUS_COMMAND_NAMES,
+                *PROVIDER_COMMAND_NAMES,
+            )
         }:
             return
         prefix = next((p for p in settings.trigger_prefixes if text.startswith(p)), "")

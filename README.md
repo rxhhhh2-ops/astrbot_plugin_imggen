@@ -9,6 +9,7 @@
 - 一句话触发：`/画 一只戴墨镜的橘猫`，或直接发「画一张……」「帮我画……」
 - 图生图：QQ 直接附图 + 工作台上传参考图，走 OpenAI 兼容 `/images/edits`（gpt-image-1 / dall-e-2 / 支持 edits 的中转站）
 - 三种服务商：OpenAI 兼容接口（OpenAI / 硅基流动 / 智谱 / 中转站）、Google Gemini、阿里云百炼 DashScope；另带离线 mock 占位图
+- **多套服务商线路**：可保存多组 provider / key / model / base_url，WebUI 下拉或 `/画服务商` 一键切换；默认线路继续跟随插件配置
 - 面向“稳定”设计：并发闸门、冷却、每日额度、超时重试、备用服务商自动降级、图片字节校验、磁盘自动清理
 - 可选 AI 工具：让大模型在用户要求作图时自动调用生图并直接把图发给用户
 
@@ -81,7 +82,7 @@ WebUI → 插件 → 绘影生图 → 配置。
 
 > 密钥也支持环境变量兜底：`IMGGEN_API_KEY`、`IMGGEN_BASE_URL`、`IMGGEN_MODEL`；备用服务商对应 `IMGGEN_BACKUP_*`。
 
-以上连接参数也可以不开配置文件：在 WebUI 工作台右上角点「设置」即可更换服务商、模型、接口地址与密钥，保存后立即生效并写回插件配置。
+以上连接参数也可以不开配置文件：在 WebUI 工作台右上角点「设置」即可更换服务商、模型、接口地址与密钥，保存后立即生效并写回插件配置。设置弹层顶部还可以「另存为新线路」，保存多套 provider / key / model 后一键切换。
 
 ### 2.3 建议开启的稳定性开关
 
@@ -115,7 +116,9 @@ WebUI → 插件 → 绘影生图 → 配置。
 | --- | --- | --- |
 | `state` | GET | 服务商、风格、配额、存储与最近图片 |
 | `settings` | GET | 读取可编辑设置（密钥只返回掩码） |
-| `save_settings` | POST | 保存服务商 / 模型 / 密钥 / 默认值并重载 |
+| `save_settings` | POST | 保存当前线路 / 模型 / 密钥 / 默认值并重载 |
+| `switch_profile` | POST | 切换当前服务商线路 |
+| `delete_profile` | POST | 删除自定义服务商线路 |
 | `generate` | POST | 生成并落盘，返回缩略图与元信息 |
 | `history` | GET | 最近生成列表 |
 | `thumb` | GET | 单张缩略图（data URI） |
@@ -138,6 +141,8 @@ WebUI → 插件 → 绘影生图 → 配置。
 /画风                          查看全部风格
 /画风 详情 国风水墨             查看该风格的提示词模板
 /画状态                        查看服务商/并发/额度/本地存储
+/画服务商                      查看全部服务商线路
+/画服务商 <名称>               管理员：切换当前全局线路
 /画任务                        查看自己的 AI 生图后台任务
 /画取消 <编号|全部>            取消排队中/生成中的任务
 /画清理                        管理员：立即清理旧图
@@ -310,7 +315,7 @@ python tests/run_all.py
 
 - `test_core.py`：风格解析/自定义风格、提示词清洗、比例尺寸换算、落盘校验与清理、冷却/额度/并发、额度持久化、熔断器、配置裁剪
 - `test_providers.py`：OpenAI b64/URL/重试/401 不重试/密钥打码、图生图 multipart 与格式回退、Gemini imageConfig 降级、DashScope 轮询与失败、空响应防御
-- `test_harness.py`：假 AstrBot 驱动 `/画`、风格指定、参数、帮助、`/画风`、`/画状态`、关键词触发、防重复触发、llm_tool、任务列表/取消、服务商熔断、黑名单、冷却、额度、群聊开关、缺配置指引、备用降级、图生图（QQ 附图 / 工作台上传 / 非法参考图 / 不支持服务商）、生命周期；以及 9 个界面接口（state / settings / save_settings / generate / history / thumb / image / cleanup / reload）与路径穿越防护
+- `test_harness.py`：假 AstrBot 驱动 `/画`、风格指定、参数、帮助、`/画风`、`/画状态`、关键词触发、防重复触发、llm_tool、任务列表/取消、服务商熔断、黑名单、冷却、额度、群聊开关、缺配置指引、备用降级、图生图（QQ 附图 / 工作台上传 / 非法参考图 / 不支持服务商）、多服务商线路（新建/切换/删除/权限）、生命周期；以及 11 个界面接口（state / settings / save_settings / switch_profile / delete_profile / generate / history / thumb / image / cleanup / reload）与路径穿越防护
 
 ## 九、目录结构
 
@@ -350,6 +355,7 @@ astrbot_plugin_imggen/
 - 提示词与你上传的描述只会发送给**你配置的服务商**；
 - 生成的图片保存在插件数据目录，按保留策略自动删除；
 - API Key 不会出现在回复、日志或错误信息中。
+- 自定义线路保存在插件数据目录 `providers.json`（Linux 下 chmod 0600），密钥只用于请求；WebUI 与聊天命令只显示是否已配置或掩码。
 
 ## 十一、参考与致谢
 
@@ -360,6 +366,13 @@ astrbot_plugin_imggen/
 [MIT](LICENSE)
 
 ## 更新记录
+
+### v1.4.0
+
+- **多套服务商线路**：可保存多组 `provider / api_key / base_url / model / quality`，WebUI 设置弹层顶部下拉切换，或管理员在聊天里发 `/画服务商 <名称>` 全局切换；`/画服务商` 不带参数可查看全部线路与当前线路；
+- 新增 `providers.json` 保存自定义线路（密钥文件权限 0600），内置「默认」线路继续跟随插件配置；删除当前线路会自动回到默认线路；
+- 新增 `switch_profile` / `delete_profile` 界面接口；`save_settings` 支持 `profile_action=create` 另存为新线路；
+- 新增 29 项线路相关测试，总计 **286 项**（core 90 / providers 66 / harness 130）。
 
 ### v1.3.4
 
