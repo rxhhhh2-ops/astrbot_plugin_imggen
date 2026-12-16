@@ -116,73 +116,99 @@
       <header class="modal-head">
         <div>
           <h2 id="settings-title">插件设置</h2>
-          <p class="muted">更换服务商、模型与生成默认值，保存后立即生效。</p>
+          <p class="muted">选择模型、管理提供商与模型列表，保存后立即生效。</p>
         </div>
         <button id="btn-settings-close" class="btn ghost small" type="button">关闭</button>
       </header>
       <div class="modal-body">
         <div id="settings-error" class="banner hidden" role="alert"></div>
 
-        <h3 class="settings-group">服务商线路</h3>
-        <div class="row profile-row">
-          <label class="field grow">
-            <span class="field-label">当前线路</span>
-            <select id="set-profile"></select>
-          </label>
-          <label class="field">
-            <span class="field-label">新线路名称</span>
-            <input id="set-profile-name" type="text" autocomplete="off"
-              placeholder="另存为时填写" maxlength="40" />
-          </label>
-          <button id="btn-profile-switch" class="btn ghost" type="button">切换</button>
-          <button id="btn-profile-save-as" class="btn ghost" type="button">另存为</button>
-          <button id="btn-profile-delete" class="btn danger ghost" type="button">删除</button>
-        </div>
-        <p id="set-profile-hint" class="field-hint"></p>
+        <h3 class="settings-group">模型选择（全局默认）</h3>
+        <p id="active-model-hint" class="field-hint"></p>
+        <div id="model-list" class="model-list"></div>
 
-        <h3 class="settings-group">主服务商</h3>
-        <div class="row">
-          <label class="field grow">
-            <span class="field-label">服务商</span>
-            <select id="set-provider"></select>
-          </label>
-          <label class="field grow">
-            <span class="field-label">模型</span>
-            <input id="set-model" type="text" list="set-model-options" autocomplete="off"
-              placeholder="例如 gpt-image-1" />
-            <datalist id="set-model-options"></datalist>
-          </label>
+        <h3 class="settings-group">模型提供商</h3>
+        <div id="provider-list" class="provider-list"></div>
+        <div class="row profile-row">
+          <button id="btn-provider-new" class="btn ghost" type="button">＋ 新增提供商</button>
         </div>
-        <label class="field">
-          <span class="field-label">接口地址 base_url</span>
-          <input id="set-base-url" type="text" autocomplete="off" placeholder="留空使用官方默认" />
-        </label>
-        <div class="row">
-          <label class="field grow">
-            <span class="field-label">API Key</span>
-            <input id="set-api-key" type="password" autocomplete="new-password"
-              placeholder="留空表示不修改" />
+
+        <div id="provider-editor" class="provider-editor hidden">
+          <h4 id="provider-editor-title">编辑提供商</h4>
+          <input id="provider-id" type="hidden" />
+          <div class="row">
+            <label class="field grow">
+              <span class="field-label">名称</span>
+              <input id="provider-name" type="text" maxlength="60" autocomplete="off"
+                placeholder="如 OpenAI 官方 / 智谱中转" />
+            </label>
+            <label class="field grow">
+              <span class="field-label">类型</span>
+              <select id="provider-kind"></select>
+            </label>
+          </div>
+          <label class="field">
+            <span class="field-label">接口地址 base_url</span>
+            <input id="provider-base-url" type="text" autocomplete="off"
+              placeholder="留空使用官方默认" />
+          </label>
+          <div class="row">
+            <label class="field grow">
+              <span class="field-label">API Key</span>
+              <input id="provider-api-key" type="password" autocomplete="new-password"
+                placeholder="留空表示不修改" />
+            </label>
+            <label class="field">
+              <span class="field-label">画质 quality</span>
+              <select id="provider-quality"></select>
+            </label>
+          </div>
+          <p id="provider-key-hint" class="field-hint"></p>
+          <label class="check">
+            <input id="provider-clear-key" type="checkbox" />
+            <span>清空已保存的 API Key</span>
           </label>
           <label class="field">
-            <span class="field-label">画质 quality</span>
-            <select id="set-quality"></select>
+            <span class="field-label">模型列表（每行一个模型）</span>
+            <textarea id="provider-models" rows="5" placeholder="例如：&#10;gpt-image-1&#10;dall-e-3&#10;flux.1-schnell"></textarea>
+            <span class="field-hint">这里的每个模型都会汇总到上方「模型选择」大列表。</span>
+          </label>
+          <div class="row profile-row">
+            <button id="btn-provider-save" class="btn primary" type="button">保存提供商</button>
+            <button id="btn-provider-cancel" class="btn ghost" type="button">取消编辑</button>
+          </div>
+        </div>
+
+        <h3 class="settings-group">全局默认值</h3>
+        <div class="row">
+          <label class="field grow">
+            <span class="field-label">默认风格</span>
+            <select id="set-default-style"></select>
+          </label>
+          <label class="field">
+            <span class="field-label">默认比例</span>
+            <select id="set-default-ratio"></select>
+          </label>
+          <label class="field">
+            <span class="field-label">默认张数</span>
+            <select id="set-default-images"></select>
           </label>
         </div>
-        <p id="set-key-hint" class="field-hint"></p>
-        <label class="check">
-          <input id="set-clear-key" type="checkbox" />
-          <span>清空已保存的 API Key</span>
-        </label>
         <label class="field">
           <span class="field-label">OpenAI 兼容返回格式</span>
           <select id="set-response-format"></select>
           <span class="field-hint">auto 优先返回 url（响应小、抗截断），不支持时自动退回 b64；仅 OpenAI 兼容生效。</span>
         </label>
+        <label class="check">
+          <input id="set-prompt-enhance" type="checkbox" />
+          <span>启用提示词增强（调用当前对话大模型扩写/翻译描述）</span>
+        </label>
+        <p class="field-hint">只影响文生图；图生图不增强。大模型不可用或超时会自动用原描述继续生成。</p>
 
-        <h3 class="settings-group">备用服务商</h3>
+        <h3 class="settings-group">备用服务商（失败自动降级）</h3>
         <label class="check">
           <input id="set-backup-enabled" type="checkbox" />
-          <span>主服务失败时自动切换备用</span>
+          <span>当前模型失败时自动切换备用</span>
         </label>
         <div id="set-backup-fields" class="backup-fields">
           <div class="row">
@@ -213,27 +239,6 @@
             <span>清空已保存的备用 API Key</span>
           </label>
         </div>
-
-        <h3 class="settings-group">生成默认值</h3>
-        <div class="row">
-          <label class="field grow">
-            <span class="field-label">默认风格</span>
-            <select id="set-default-style"></select>
-          </label>
-          <label class="field">
-            <span class="field-label">默认比例</span>
-            <select id="set-default-ratio"></select>
-          </label>
-          <label class="field">
-            <span class="field-label">默认张数</span>
-            <select id="set-default-images"></select>
-          </label>
-        </div>
-        <label class="check">
-          <input id="set-prompt-enhance" type="checkbox" />
-          <span>启用提示词增强（调用当前对话大模型扩写/翻译描述）</span>
-        </label>
-        <p class="field-hint">只影响文生图；图生图不增强。大模型不可用或超时会自动用原描述继续生成。</p>
         <p class="field-hint">API Key 只写不读，页面只显示掩码。冷却、额度、触发词等更多参数仍可在插件配置页调整。</p>
       </div>
       <footer class="modal-foot">

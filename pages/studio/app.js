@@ -690,10 +690,10 @@
     });
   }
 
-  function providerMeta(id) {
-    var providers = (state.settings && state.settings.providers) || [];
-    for (var i = 0; i < providers.length; i += 1) {
-      if (providers[i].id === id) return providers[i];
+  function providerKindMeta(kind) {
+    var list = (state.settings && state.settings.provider_kinds) || [];
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i].id === kind) return list[i];
     }
     return null;
   }
@@ -708,53 +708,8 @@
     $("settings-error").className = "banner hidden";
   }
 
-  function updateProviderHints() {
-    var meta = providerMeta($("set-provider").value);
-    if (!meta) return;
-    fillDatalist($("set-model-options"), meta.models || []);
-    $("set-model").placeholder = meta.default_model
-      ? "默认 " + meta.default_model
-      : "填写模型名";
-    $("set-base-url").placeholder = meta.default_base_url
-      ? "默认 " + meta.default_base_url
-      : "mock 不需要接口地址";
-    var needsKey = meta.needs_key !== false;
-    $("set-api-key").disabled = !needsKey;
-    $("set-clear-key").disabled = !needsKey;
-    if (!needsKey) {
-      $("set-key-hint").textContent = "离线 mock 不需要 API Key。";
-    } else if (
-      state.settings && state.settings.provider &&
-      state.settings.provider !== $("set-provider").value
-    ) {
-      $("set-key-hint").textContent = "已更换服务商：请填写新的 API Key；留空会清空原 Key。";
-    } else {
-      $("set-key-hint").textContent = state.settings && state.settings.has_api_key
-        ? "已保存密钥：" + state.settings.api_key_masked
-        : "尚未保存密钥。";
-    }
-  }
-
-  function handleProviderChange() {
-    var nextKind = $("set-provider").value;
-    var prev = providerMeta(state.currentProvider);
-    var next = providerMeta(nextKind);
-    var baseInput = $("set-base-url");
-    var base = baseInput.value.trim();
-    if (!base || (prev && base === (prev.default_base_url || ""))) {
-      baseInput.value = next ? next.default_base_url || "" : "";
-    }
-    var modelInput = $("set-model");
-    var model = modelInput.value.trim();
-    if (!model || (prev && model === (prev.default_model || ""))) {
-      modelInput.value = next ? next.default_model || "" : "";
-    }
-    state.currentProvider = nextKind;
-    updateProviderHints();
-  }
-
   function updateBackupHints() {
-    var meta = providerMeta($("set-backup-provider").value);
+    var meta = providerKindMeta($("set-backup-provider").value);
     if (!meta) return;
     fillDatalist($("set-backup-model-options"), meta.models || []);
     $("set-backup-model").placeholder = meta.default_model
@@ -785,58 +740,249 @@
     if (enabled) updateBackupHints();
   }
 
-  function profileOptions(data) {
-    return (data.profiles || []).map(function (item) {
-      return {
-        id: item.id,
-        label: item.name + " · " + item.kind + (item.active ? "（当前）" : "")
-      };
+  async function switchModel(uid) {
+    var settings = state.settings || {};
+    if (!uid || uid === settings.active_uid) return;
+    hideSettingsError();
+    try {
+      var data = await apiPost("switch_model", { uid: uid });
+      settings.active_uid = data.active_uid || uid;
+      settings.active_model = data.active_model || {};
+      settings.models = data.models || settings.models || [];
+      renderModelList(settings);
+      await loadState();
+      toast("已切换模型：" + modelLabel(settings.active_model || {}), "ok");
+    } catch (err) {
+      showSettingsError("切换模型失败：" + (err && err.message ? err.message : err));
+    }
+  }
+
+  function modelLabel(info) {
+    if (!info || !info.model) return "未选择";
+    return (info.provider_name || info.provider || "") + " · " + info.model;
+  }
+
+  function renderModelList(data) {
+    var box = $("model-list");
+    box.innerHTML = "";
+    var models = data.models || [];
+    var activeUid = data.active_uid || "";
+    var active = data.active_model || {};
+    $("active-model-hint").textContent = active && active.model
+      ? "当前全局模型：" + modelLabel(active) + "（" + (active.kind || "") + "）"
+      : "还没有模型，请先在下方添加提供商和模型。";
+    if (!models.length) {
+      box.innerHTML = '<div class="empty">暂无模型。先在下方「模型提供商」里新增提供商并填写模型列表。</div>';
+      return;
+    }
+    var groups = [];
+    var groupMap = {};
+    models.forEach(function (row) {
+      var key = row.provider_id || row.provider_name || "other";
+      if (!groupMap[key]) {
+        groupMap[key] = { name: row.provider_name || key, rows: [] };
+        groups.push(groupMap[key]);
+      }
+      groupMap[key].rows.push(row);
+    });
+    groups.forEach(function (group) {
+      box.appendChild(el("div", "model-group-title", group.name));
+      group.rows.forEach(function (row) {
+        var activeRow = row.uid === activeUid;
+        var button = el("button", "model-item" + (activeRow ? " active" : ""));
+        button.type = "button";
+        button.title = "点击设为全局默认模型";
+        button.appendChild(el("span", "model-name", row.model));
+        button.appendChild(el("span", "model-kind", row.kind || ""));
+        if (activeRow) button.appendChild(el("span", "model-check", "✓ 当前"));
+        button.addEventListener("click", function () {
+          switchModel(row.uid);
+        });
+        box.appendChild(button);
+      });
     });
   }
 
-  function selectedProfile(data) {
-    var id = $("set-profile").value;
-    var list = data.profiles || [];
-    for (var i = 0; i < list.length; i += 1) {
-      if (list[i].id === id) return list[i];
-    }
-    return null;
-  }
-
-  function updateProfileHint() {
-    var profile = selectedProfile(state.settings || {});
-    var hint = $("set-profile-hint");
-    var deleteButton = $("btn-profile-delete");
-    if (deleteButton.dataset.armed) {
-      delete deleteButton.dataset.armed;
-      deleteButton.textContent = "删除";
-    }
-    if (!profile) {
-      hint.textContent = "";
-      deleteButton.disabled = true;
+  function renderProviders(data) {
+    var box = $("provider-list");
+    box.innerHTML = "";
+    var providers = data.providers || [];
+    if (!providers.length) {
+      box.innerHTML = '<div class="empty">还没有提供商。</div>';
       return;
     }
-    deleteButton.disabled = Boolean(profile.builtin);
-    if (profile.builtin) {
-      hint.textContent = "默认线路跟随插件配置里的主服务商；保存会直接修改插件配置。";
-    } else {
-      hint.textContent =
-        "线路「" + profile.name + "」· " + profile.kind + " · " +
-        (profile.has_key ? "已保存密钥 " + profile.api_key_masked : "尚未保存密钥") +
-        "。保存只修改当前选中的线路。";
+    providers.forEach(function (provider) {
+      var card = el("div", "provider-card");
+      var head = el("div", "provider-head");
+      head.appendChild(el("strong", "", provider.name));
+      head.appendChild(el("span", "provider-kind", provider.kind));
+      card.appendChild(head);
+      var metaBits = [provider.model_count + " 个模型"];
+      if (provider.base_url) metaBits.push(provider.base_url);
+      metaBits.push(provider.has_key ? "密钥 " + (provider.api_key_masked || "已保存") : "未配置密钥");
+      card.appendChild(el("div", "provider-meta", metaBits.join(" · ")));
+      var models = el("div", "provider-models");
+      (provider.models || []).forEach(function (model) {
+        models.appendChild(el("span", "model-chip", model));
+      });
+      card.appendChild(models);
+      var actions = el("div", "provider-actions");
+      var edit = el("button", "btn ghost small", "编辑");
+      edit.type = "button";
+      edit.addEventListener("click", function () {
+        openProviderEditor(provider.id);
+      });
+      var del = el("button", "btn danger ghost small", "删除");
+      del.type = "button";
+      del.addEventListener("click", function () {
+        deleteProvider(provider.id, del);
+      });
+      actions.appendChild(edit);
+      actions.appendChild(del);
+      card.appendChild(actions);
+      box.appendChild(card);
+    });
+  }
+
+  function updateProviderKindHints() {
+    var meta = providerKindMeta($("provider-kind").value);
+    if (!meta) return;
+    $("provider-base-url").placeholder = meta.default_base_url
+      ? "默认 " + meta.default_base_url
+      : "mock 不需要接口地址";
+    $("provider-models").placeholder = meta.models && meta.models.length
+      ? "每行一个模型，例如：\n" + meta.models.slice(0, 4).join("\n")
+      : "每行一个模型";
+    var needsKey = meta.needs_key !== false;
+    $("provider-api-key").disabled = !needsKey;
+    $("provider-clear-key").disabled = !needsKey;
+  }
+
+  function openProviderEditor(providerId) {
+    var data = state.settings || {};
+    var provider = null;
+    (data.providers || []).forEach(function (item) {
+      if (item.id === providerId) provider = item;
+    });
+    var editor = $("provider-editor");
+    editor.classList.remove("hidden");
+    $("provider-editor-title").textContent = provider ? "编辑提供商：" + provider.name : "新增提供商";
+    $("provider-id").value = provider ? provider.id : "";
+    $("provider-name").value = provider ? provider.name : "";
+    fillSelect(
+      $("provider-kind"),
+      data.provider_kinds || [],
+      provider ? provider.kind : "openai"
+    );
+    fillSelect(
+      $("provider-quality"),
+      data.quality_options || ["auto"],
+      provider ? provider.quality || "auto" : "auto"
+    );
+    $("provider-base-url").value = provider ? provider.base_url || "" : "";
+    $("provider-api-key").value = "";
+    $("provider-api-key").placeholder = provider && provider.has_key
+      ? "已保存 " + (provider.api_key_masked || "") + "，留空不修改"
+      : "粘贴 API Key";
+    $("provider-clear-key").checked = false;
+    $("provider-models").value = provider ? (provider.models || []).join("\n") : "";
+    var needsKey = (providerKindMeta(provider ? provider.kind : "openai") || {}).needs_key !== false;
+    $("provider-api-key").disabled = !needsKey;
+    $("provider-clear-key").disabled = !needsKey;
+    $("provider-key-hint").textContent = provider && provider.has_key
+      ? "已保存密钥：" + (provider.api_key_masked || "")
+      : "尚未保存密钥。";
+    updateProviderKindHints();
+    editor.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  function applyCatalogData(data) {
+    var settings = state.settings || (state.settings = {});
+    if (data.providers) settings.providers = data.providers;
+    if (data.models) settings.models = data.models;
+    if (data.active_uid) settings.active_uid = data.active_uid;
+    if (data.active_model) settings.active_model = data.active_model;
+    renderModelList(settings);
+    renderProviders(settings);
+  }
+
+  async function saveProvider() {
+    var id = $("provider-id").value.trim();
+    var name = $("provider-name").value.trim();
+    if (!name) {
+      showSettingsError("请填写提供商名称");
+      $("provider-name").focus();
+      return;
+    }
+    var models = $("provider-models").value
+      .split(/[\n,，]+/)
+      .map(function (item) { return item.trim(); })
+      .filter(function (item) { return item; });
+    if (!models.length) {
+      showSettingsError("请至少填写一个模型（每行一个）");
+      $("provider-models").focus();
+      return;
+    }
+    var button = $("btn-provider-save");
+    button.disabled = true;
+    hideSettingsError();
+    try {
+      var data = await apiPost("save_provider", {
+        id: id,
+        name: name,
+        kind: $("provider-kind").value,
+        base_url: $("provider-base-url").value.trim(),
+        api_key: $("provider-api-key").value.trim(),
+        clear_api_key: $("provider-clear-key").checked,
+        quality: $("provider-quality").value,
+        models: models
+      });
+      applyCatalogData(data);
+      $("provider-editor").classList.add("hidden");
+      await loadState();
+      toast(data.message || "提供商已保存", "ok");
+    } catch (err) {
+      showSettingsError("保存提供商失败：" + (err && err.message ? err.message : err));
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function deleteProvider(providerId, button) {
+    if (button.dataset.armed !== providerId) {
+      button.dataset.armed = providerId;
+      button.textContent = "确认删除？";
+      setTimeout(function () {
+        if (button.dataset.armed === providerId) {
+          delete button.dataset.armed;
+          button.textContent = "删除";
+        }
+      }, 4000);
+      return;
+    }
+    delete button.dataset.armed;
+    button.disabled = true;
+    hideSettingsError();
+    try {
+      var data = await apiPost("delete_provider", { id: providerId });
+      if ($("provider-id").value === providerId) {
+        $("provider-editor").classList.add("hidden");
+      }
+      applyCatalogData(data);
+      await loadState();
+      toast("提供商已删除", "ok");
+    } catch (err) {
+      showSettingsError("删除提供商失败：" + (err && err.message ? err.message : err));
+    } finally {
+      button.disabled = false;
+      button.textContent = "删除";
     }
   }
 
   function fillSettingsForm(data) {
-    var providers = data.providers || [];
-    fillSelect($("set-profile"), profileOptions(data), data.active_profile);
-    fillSelect($("set-provider"), providers, data.provider);
-    state.currentProvider = data.provider;
-    $("set-profile-name").value = "";
-    fillSelect($("set-backup-provider"), providers, data.backup_provider);
-    fillSelect($("set-quality"), data.quality_options || [], data.quality);
+    var providerKinds = data.provider_kinds || [];
     fillSelect($("set-response-format"), data.response_formats || [], data.openai_response_format);
-
+    fillSelect($("set-backup-provider"), providerKinds, data.backup_provider);
     fillSelect($("set-default-style"), data.styles || [], data.default_style);
     fillSelect($("set-default-ratio"), data.ratios || [], data.default_ratio);
     var counts = [];
@@ -846,16 +992,7 @@
     }
     fillSelect($("set-default-images"), counts, String(data.default_images || 1));
 
-    $("set-model").value = data.model || "";
-    $("set-base-url").value = data.base_url || "";
-    $("set-api-key").value = "";
-    $("set-api-key").placeholder = data.has_api_key
-      ? "已保存 " + data.api_key_masked + "，留空不修改"
-      : "粘贴 API Key";
-    $("set-clear-key").checked = false;
-
     $("set-backup-enabled").checked = Boolean(data.backup_enabled);
-    $("set-prompt-enhance").checked = Boolean(data.prompt_enhance);
     $("set-backup-model").value = data.backup_model || "";
     $("set-backup-base-url").value = data.backup_base_url || "";
     $("set-backup-api-key").value = "";
@@ -863,9 +1000,11 @@
       ? "已保存 " + data.backup_api_key_masked + "，留空不修改"
       : "粘贴备用 API Key";
     $("set-clear-backup-key").checked = false;
+    $("set-prompt-enhance").checked = Boolean(data.prompt_enhance);
 
-    updateProviderHints();
-    updateProfileHint();
+    $("provider-editor").classList.add("hidden");
+    renderModelList(data);
+    renderProviders(data);
     updateBackupVisibility();
   }
 
@@ -876,49 +1015,8 @@
     return state.settings;
   }
 
-  async function switchProfile() {
-    var button = $("btn-profile-switch");
-    var select = $("set-profile");
-    var profile = selectedProfile(state.settings || {});
-    if (!profile) return;
-    button.disabled = true;
-    select.disabled = true;
-    button.textContent = "切换中…";
-    hideSettingsError();
-    try {
-      var data = await apiPost("switch_profile", { profile_id: profile.id });
-      await reloadSettingsForm();
-      await loadState();
-      toast(
-        "已切换线路：" + profile.name + " · " +
-          (data.provider || "") + " · " + (data.model || ""),
-        "ok"
-      );
-    } catch (err) {
-      showSettingsError("切换线路失败：" + (err && err.message ? err.message : err));
-      try {
-        await reloadSettingsForm();
-      } catch (reloadErr) {
-        /* 保留原错误提示 */
-      }
-    } finally {
-      button.disabled = false;
-      select.disabled = false;
-      button.textContent = "切换";
-      updateProfileHint();
-    }
-  }
-
-  function settingsPayload(extra) {
-    var payload = {
-      profile_id: $("set-profile").value,
-      profile_action: "save",
-      provider: $("set-provider").value,
-      model: $("set-model").value.trim(),
-      base_url: $("set-base-url").value.trim(),
-      api_key: $("set-api-key").value.trim(),
-      clear_api_key: $("set-clear-key").checked,
-      quality: $("set-quality").value,
+  function settingsPayload() {
+    return {
       openai_response_format: $("set-response-format").value,
       backup_enabled: $("set-backup-enabled").checked,
       backup_provider: $("set-backup-provider").value,
@@ -931,71 +1029,6 @@
       default_images: Number($("set-default-images").value || 1),
       prompt_enhance: $("set-prompt-enhance").checked
     };
-    if (extra) {
-      Object.keys(extra).forEach(function (key) {
-        payload[key] = extra[key];
-      });
-    }
-    return payload;
-  }
-
-  async function saveAsProfile() {
-    var input = $("set-profile-name");
-    var name = input.value.trim();
-    if (!name) {
-      showSettingsError("请先填写「新线路名称」。");
-      input.focus();
-      return;
-    }
-    var button = $("btn-profile-save-as");
-    button.disabled = true;
-    hideSettingsError();
-    try {
-      var data = await apiPost(
-        "save_settings",
-        settingsPayload({ profile_action: "create", profile_name: name })
-      );
-      if (data && data.warning) toast(data.warning, "error", 9000);
-      await reloadSettingsForm();
-      await loadState();
-      toast("已保存并切换到线路：" + name, "ok");
-    } catch (err) {
-      showSettingsError("保存线路失败：" + (err && err.message ? err.message : err));
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  async function deleteProfile() {
-    var profile = selectedProfile(state.settings || {});
-    if (!profile || profile.builtin) return;
-    var button = $("btn-profile-delete");
-    if (button.dataset.armed !== profile.id) {
-      button.dataset.armed = profile.id;
-      button.textContent = "确认删除？";
-      setTimeout(function () {
-        if (button.dataset.armed === profile.id) {
-          delete button.dataset.armed;
-          button.textContent = "删除";
-        }
-      }, 4000);
-      return;
-    }
-    delete button.dataset.armed;
-    button.disabled = true;
-    hideSettingsError();
-    try {
-      await apiPost("delete_profile", { profile_id: profile.id });
-      await reloadSettingsForm();
-      await loadState();
-      toast("已删除线路：" + profile.name, "ok");
-    } catch (err) {
-      showSettingsError("删除线路失败：" + (err && err.message ? err.message : err));
-    } finally {
-      button.disabled = false;
-      button.textContent = "删除";
-      updateProfileHint();
-    }
   }
 
   async function openSettings() {
@@ -1009,7 +1042,6 @@
       state.settings = data || {};
       fillSettingsForm(state.settings);
       $("btn-settings-save").disabled = false;
-      $("set-provider").focus();
     } catch (err) {
       showSettingsError("读取设置失败：" + (err && err.message ? err.message : err));
     }
@@ -1032,10 +1064,7 @@
       if (data && data.warning) {
         toast(data.warning, "error", 9000);
       } else {
-        toast(
-          "设置已保存：" + (data.provider || "") + " · " + (data.model || ""),
-          "ok"
-        );
+        toast("设置已保存", "ok");
       }
       closeSettings();
       await loadState();
@@ -1173,14 +1202,15 @@
       setReferenceFile(this.files && this.files[0]);
     });
     $("btn-reference-clear").addEventListener("click", clearReference);
-    $("set-provider").addEventListener("change", handleProviderChange);
-    $("set-profile").addEventListener("change", function () {
-      updateProfileHint();
-      switchProfile();
+    $("btn-provider-new").addEventListener("click", function () {
+      openProviderEditor(null);
+      $("provider-name").focus();
     });
-    $("btn-profile-switch").addEventListener("click", switchProfile);
-    $("btn-profile-save-as").addEventListener("click", saveAsProfile);
-    $("btn-profile-delete").addEventListener("click", deleteProfile);
+    $("btn-provider-save").addEventListener("click", saveProvider);
+    $("btn-provider-cancel").addEventListener("click", function () {
+      $("provider-editor").classList.add("hidden");
+    });
+    $("provider-kind").addEventListener("change", updateProviderKindHints);
     $("set-backup-provider").addEventListener("change", updateBackupHints);
     $("set-backup-enabled").addEventListener("change", updateBackupVisibility);
     $("settings-modal").addEventListener("click", function (event) {

@@ -499,3 +499,79 @@ input[type="file"]:hover { border-color: var(--primary); }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 2s; }
 }
+
+/* ---------- 模型目录 / 提供商 ---------- */
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 280px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-soft);
+}
+.model-group-title {
+  margin: 4px 0 2px;
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.model-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+.model-item:hover { border-color: var(--line); }
+.model-item.active { border-color: var(--primary); background: var(--primary-soft, var(--panel-2)); }
+.model-name { font-weight: 600; overflow-wrap: anywhere; }
+.model-kind {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+.model-check { font-size: 11px; color: var(--primary); white-space: nowrap; }
+.provider-list { display: flex; flex-direction: column; gap: 8px; }
+.provider-card {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.provider-head { display: flex; align-items: center; gap: 8px; }
+.provider-kind {
+  font-size: 11px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+.provider-meta { margin: 5px 0; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.provider-models { display: flex; flex-wrap: wrap; gap: 5px; }
+.model-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.provider-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 8px; }
+.provider-editor {
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid var(--primary);
+  border-radius: 10px;
+  background: var(--bg-soft);
+}
+.provider-editor h4 { margin: 0 0 10px; font-size: 13px; }

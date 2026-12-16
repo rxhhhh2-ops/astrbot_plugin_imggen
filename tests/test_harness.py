@@ -499,7 +499,7 @@ async def main():
     )
 
     print("== 插件页面接口 ==")
-    check(len(plugin.context.web_apis) == 15, "启动时注册了 15 个界面接口")
+    check(len(plugin.context.web_apis) == 16, "启动时注册了 16 个界面接口")
     check(
         any(
             item["route"] == "/astrbot_plugin_imggen/state"
@@ -614,26 +614,35 @@ async def main():
         "非 OpenAI 兼容服务商拒绝图生图",
     )
 
-    print("== 工作台设置接口 ==")
+    # 上一个临时插件把共享 providers.json 写成了 gemini，这里清掉让主插件按自己的配置重建
+    try:
+        (
+            Path(os.environ["FAKE_IMGGEN_DATA"])
+            / "astrbot_plugin_imggen"
+            / "providers.json"
+        ).unlink()
+    except (KeyError, FileNotFoundError, OSError):
+        pass
+    plugin._catalog_obj = None
+
+    print("== 设置 / 模型目录接口 ==")
     settings_res = await plugin.api_settings()
     check(settings_res.get("status") == "ok", "settings 接口返回 ok")
     settings_data = settings_res["data"]
     check(
-        [item["id"] for item in settings_data["providers"]]
+        [item["id"] for item in settings_data["provider_kinds"]]
         == ["openai", "gemini", "dashscope", "mock"],
-        "settings 返回 4 个服务商选项",
+        "settings 返回 4 种服务商类型",
     )
-    check(settings_data["provider"] == "mock", "settings 回显当前服务商")
-    check(settings_data["has_api_key"] is False, "mock 初始没有密钥")
+    check(
+        len(settings_data["models"]) == 1
+        and settings_data["active_model"]["model"] == "mock-1",
+        "初始模型列表来自插件配置",
+    )
     check(len(settings_data["styles"]) >= 30, "settings 返回默认风格选项")
 
     def settings_payload(**overrides):
         body = {
-            "provider": "openai",
-            "model": "gpt-image-1",
-            "base_url": "",
-            "api_key": "sk-test-abcd1234",
-            "quality": "auto",
             "openai_response_format": "auto",
             "backup_enabled": False,
             "backup_provider": "mock",
@@ -643,6 +652,7 @@ async def main():
             "default_style": "anime",
             "default_ratio": "16:9",
             "default_images": 2,
+            "prompt_enhance": False,
         }
         body.update(overrides)
         return body
@@ -652,58 +662,15 @@ async def main():
 
     plugin._json_body = save_main
     saved = await plugin.api_save_settings()
-    check(saved.get("status") == "ok", "保存设置成功")
+    check(saved.get("status") == "ok", "保存默认设置成功")
     check(saved["data"]["persisted"] is True, "配置已写回（假 AstrBot）")
-    check(plugin.config["provider"] == "openai", "provider 写入配置")
-    check(plugin.config["api_key"] == "sk-test-abcd1234", "API Key 写入配置")
-    check(plugin.settings.primary.kind == "openai", "保存后立即重载服务商")
     check(plugin.settings.default_style == "anime", "默认风格已保存")
     check(plugin.settings.default_ratio == "16:9", "默认比例已保存")
     check(plugin.settings.default_images == 2, "默认张数已保存")
-    check(saved["data"]["ready"] is True, "填好密钥后服务商可用")
-
-    masked = await plugin.api_settings()
-    check(masked["data"]["api_key_masked"] == "sk-****1234", "settings 只返回密钥掩码")
-
-    async def save_keep_key():
-        return settings_payload(model="dall-e-3", api_key="")
-
-    plugin._json_body = save_keep_key
-    kept = await plugin.api_save_settings()
-    check(kept["status"] == "ok", "空密钥保存成功")
-    check(plugin.config["api_key"] == "sk-test-abcd1234", "空密钥保留原值")
-
-    async def save_clear_key():
-        return settings_payload(model="dall-e-3", api_key="", clear_api_key=True)
-
-    plugin._json_body = save_clear_key
-    cleared = await plugin.api_save_settings()
-    check(plugin.config["api_key"] == "", "可以显式清空密钥")
-    check(cleared["data"]["ready"] is False, "无密钥时提示未就绪")
-    check("尚未配置完整" in cleared["data"]["warning"], "返回未就绪警告")
-
-    async def save_bad_provider():
-        return {"provider": "nope"}
-
-    plugin._json_body = save_bad_provider
-    bad_provider = await plugin.api_save_settings()
-    check(
-        bad_provider["status"] == "error" and "服务商" in bad_provider["message"],
-        "非法服务商被拒绝",
-    )
-
-    async def save_bad_base():
-        return {"provider": "openai", "base_url": "ftp://example.com"}
-
-    plugin._json_body = save_bad_base
-    bad_base = await plugin.api_save_settings()
-    check(
-        bad_base["status"] == "error" and "http" in bad_base["message"],
-        "非法接口地址被拒绝",
-    )
+    check(plugin.config["prompt_enhance"] is False, "提示词增强开关写入配置")
 
     async def save_bad_style():
-        return {"provider": "mock", "default_style": "zzz-not-a-style"}
+        return {"default_style": "zzz-not-a-style"}
 
     plugin._json_body = save_bad_style
     bad_style = await plugin.api_save_settings()
@@ -712,131 +679,190 @@ async def main():
         "未知默认风格被拒绝",
     )
 
-    print("== 服务商线路 ==")
-    settings_data = (await plugin.api_settings())["data"]
+    print("== 提供商与模型大列表 ==")
+
+    async def add_provider():
+        return {
+            "name": "OpenAI 官方",
+            "kind": "openai",
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-test-abcd1234",
+            "quality": "high",
+            "models": ["gpt-image-1", "dall-e-3"],
+        }
+
+    plugin._json_body = add_provider
+    added = await plugin.api_save_provider()
+    check(added.get("status") == "ok", "新增提供商成功")
+    provider_id = added["data"]["provider"]["id"]
+    check(len(added["data"]["models"]) == 3, "多模型汇总到大列表")
     check(
-        settings_data["active_profile"] == "default"
-        and settings_data["profiles"][0]["builtin"],
-        "初始使用内置默认线路",
-    )
-
-    async def save_profile():
-        return settings_payload(
-            provider="openai",
-            model="route-model",
-            api_key="sk-route-1234",
-            profile_action="create",
-            profile_name="测试线路",
-        )
-
-    plugin._json_body = save_profile
-    created = await plugin.api_save_settings()
-    check(created["status"] == "ok", "另存为新线路成功")
-    profile_id = created["data"]["profile_id"]
-    check(profile_id.startswith("p_"), "新线路有独立 id")
-    check(plugin.settings.primary.model == "route-model", "新建后立即使用新线路")
-    check(plugin.settings.primary.api_key == "sk-route-1234", "新线路保存密钥")
-    check(plugin.config["model"] == "dall-e-3", "自定义线路不覆盖插件主配置")
-
-    async def save_profile_without_key():
-        return settings_payload(
-            provider="openai",
-            model="route-model",
-            api_key="",
-            profile_id=profile_id,
-        )
-
-    plugin._json_body = save_profile_without_key
-    await plugin.api_save_settings()
-    check(
-        plugin.settings.primary.api_key == "sk-route-1234",
-        "自定义线路空密钥时保留原值",
-    )
-
-    settings_data = (await plugin.api_settings())["data"]
-    check(len(settings_data["profiles"]) == 2, "线路列表包含默认和自定义")
-    check(
-        all(
-            "api_key" not in row or not row["api_key"]
-            for row in settings_data["profiles"]
+        any(
+            row["provider_id"] == provider_id and row["model"] == "dall-e-3"
+            for row in added["data"]["models"]
         ),
-        "线路列表不返回密钥明文",
+        "提供商下的多个模型都出现在大列表",
     )
 
-    async def switch_default():
-        return {"profile_id": "default"}
-
-    plugin._json_body = switch_default
-    switched = await plugin.api_switch_profile()
+    settings_data = (await plugin.api_settings())["data"]
+    openai_row = next(
+        (row for row in settings_data["providers"] if row["id"] == provider_id), {}
+    )
+    check(openai_row.get("api_key_masked") == "sk-****1234", "提供商密钥只返回掩码")
     check(
-        switched["status"] == "ok" and plugin.settings.primary.kind == "openai",
-        "可切回默认线路",
+        all("api_key" not in row for row in settings_data["providers"]),
+        "提供商列表不返回密钥字段",
     )
 
-    async def switch_custom():
-        return {"profile_id": profile_id}
+    uid = f"{provider_id}::gpt-image-1"
 
-    plugin._json_body = switch_custom
-    switched = await plugin.api_switch_profile()
+    async def switch_uid():
+        return {"uid": uid}
+
+    plugin._json_body = switch_uid
+    switched = await plugin.api_switch_model()
+    check(switched.get("status") == "ok", "大列表切换模型成功")
     check(
-        switched["status"] == "ok" and plugin.settings.primary.model == "route-model",
-        "可按 id 切回自定义线路",
-    )
-
-    event = AstrMessageEvent("画服务商 测试线路", admin=True)
-    await drive(plugin.providers_cmd, event)
-    check(any("已切换" in text for text in event.texts), "聊天命令可切换线路")
-    event = AstrMessageEvent("画服务商 测试线路", admin=False)
-    await drive(plugin.providers_cmd, event)
-    check(any("仅管理员" in text for text in event.texts), "非管理员不能切换线路")
-
-    event = AstrMessageEvent("画模型", admin=True)
-    await drive(plugin.models_cmd, event)
-    check(any("route-model" in text for text in event.texts), "模型命令列出当前模型")
-    event = AstrMessageEvent("画模型 dall-e-3", admin=True)
-    await drive(plugin.models_cmd, event)
-    check(plugin.settings.primary.model == "dall-e-3", "聊天命令切换自定义线路模型")
-    event = AstrMessageEvent("画模型 gpt-image-1", admin=False)
-    await drive(plugin.models_cmd, event)
-    check(any("仅管理员" in text for text in event.texts), "非管理员不能切换模型")
-
-    async def delete_custom():
-        return {"profile_id": profile_id}
-
-    plugin._json_body = delete_custom
-    deleted = await plugin.api_delete_profile()
-    check(deleted["status"] == "ok", "删除自定义线路成功")
-    remaining = (await plugin.api_settings())["data"]
-    check(
-        len(remaining["profiles"]) == 1 and remaining["active_profile"] == "default",
-        "删除后回到默认线路",
-    )
-
-    event = AstrMessageEvent("画模型 gpt-image-1", admin=True)
-    await drive(plugin.models_cmd, event)
-    check(
-        plugin.config["model"] == "gpt-image-1"
+        plugin.settings.primary.kind == "openai"
         and plugin.settings.primary.model == "gpt-image-1",
-        "聊天命令切换默认线路模型并写回配置",
+        "切换后立即生效",
     )
+    check(switched["data"]["active_model"]["model"] == "gpt-image-1", "返回当前模型")
 
-    plugin.config["api_key"] = "sk-old-key"
-    plugin.settings = MOD.RuntimeSettings.from_mapping(plugin.config)
+    async def switch_bad():
+        return {"uid": "nope::model"}
 
-    async def save_cross_provider():
-        return settings_payload(
-            profile_id="default",
-            provider="gemini",
-            model="gemini-2.5-flash-image",
-            api_key="",
-        )
+    plugin._json_body = switch_bad
+    bad_switch = await plugin.api_switch_model()
+    check(bad_switch["status"] == "error", "切换到不存在的模型被拒绝")
 
-    plugin._json_body = save_cross_provider
-    await plugin.api_save_settings()
+    print("== 聊天切模型与提供商 ==")
+    model_event = AstrMessageEvent("画模型 dall-e-3")
+    await drive(plugin.models_cmd, model_event)
     check(
-        plugin.config["api_key"] == "" and plugin.config["provider"] == "gemini",
-        "更换 provider 时不会继承旧 API Key",
+        any("你的模型已切换到" in text for text in model_event.texts),
+        "普通用户可切换自己的模型",
     )
+    user_key = plugin._user_key(model_event)
+    check(
+        plugin._catalog().user_model(user_key)["model"] == "dall-e-3", "个人模型已保存"
+    )
+    eff_settings, _chain, model_info = plugin._effective_for_user(user_key)
+    check(eff_settings.primary.model == "dall-e-3", "生成时解析到个人模型")
+    check(model_info and model_info["model"] == "dall-e-3", "解析出模型信息")
+
+    list_event = AstrMessageEvent("画模型")
+    await drive(plugin.models_cmd, list_event)
+    check(
+        any(
+            "OpenAI 官方" in text and "gpt-image-1" in text for text in list_event.texts
+        ),
+        "画模型列出全部提供商的模型",
+    )
+
+    deny_event = AstrMessageEvent("画模型 全局 gpt-image-1", admin=False)
+    await drive(plugin.models_cmd, deny_event)
+    check(
+        any("仅管理员" in text for text in deny_event.texts), "非管理员不能切全局模型"
+    )
+
+    global_event = AstrMessageEvent("画模型 全局 gpt-image-1", admin=True)
+    await drive(plugin.models_cmd, global_event)
+    check(
+        plugin._catalog().active_model()["model"] == "gpt-image-1", "管理员可切全局模型"
+    )
+
+    reset_event = AstrMessageEvent("画模型 默认")
+    await drive(plugin.models_cmd, reset_event)
+    check(
+        plugin._catalog().user_uid(plugin._user_key(reset_event))
+        == plugin._catalog().active_uid,
+        "画模型 默认 恢复跟随全局",
+    )
+
+    provider_list_event = AstrMessageEvent("画服务商")
+    await drive(plugin.providers_cmd, provider_list_event)
+    check(
+        any("OpenAI 官方" in text for text in provider_list_event.texts),
+        "画服务商列出提供商与模型",
+    )
+    provider_switch_event = AstrMessageEvent("画服务商 OpenAI 官方")
+    await drive(plugin.providers_cmd, provider_switch_event)
+    check(
+        plugin._catalog().user_model(plugin._user_key(provider_switch_event))["model"]
+        == "gpt-image-1",
+        "画服务商 <名称> 切到该提供商第一个模型",
+    )
+
+    async def update_provider():
+        return {
+            "id": provider_id,
+            "name": "OpenAI 官方",
+            "kind": "openai",
+            "base_url": "https://api.example.com/v1",
+            "api_key": "",
+            "quality": "high",
+            "models": ["gpt-image-1"],
+        }
+
+    plugin._json_body = update_provider
+    updated = await plugin.api_save_provider()
+    check(updated.get("status") == "ok", "编辑提供商成功")
+    check(
+        plugin._catalog().provider_edit_data(provider_id)["api_key"]
+        == "sk-test-abcd1234",
+        "编辑提供商空密钥保留原值",
+    )
+    check(len(updated["data"]["models"]) == 2, "编辑模型列表后大列表同步")
+
+    async def delete_provider():
+        return {"id": provider_id}
+
+    plugin._json_body = delete_provider
+    deleted = await plugin.api_delete_provider()
+    check(deleted.get("status") == "ok", "删除提供商成功")
+    check(len(deleted["data"]["models"]) == 1, "删除提供商后其模型从大列表移除")
+
+    async def delete_last_provider():
+        return {"id": plugin._catalog().providers[0]["id"]}
+
+    plugin._json_body = delete_last_provider
+    last_del = await plugin.api_delete_provider()
+    check(last_del["status"] == "error", "至少保留一个提供商")
+
+    async def add_mock2():
+        return {
+            "name": "备用 Mock",
+            "kind": "mock",
+            "base_url": "",
+            "api_key": "",
+            "quality": "auto",
+            "models": ["mock-2"],
+        }
+
+    plugin._json_body = add_mock2
+    added_mock = await plugin.api_save_provider()
+    mock2_id = added_mock["data"]["provider"]["id"]
+    uevent = AstrMessageEvent("画模型 mock-2")
+    await drive(plugin.models_cmd, uevent)
+    draw_event = AstrMessageEvent("画 个人模型测试")
+    await drive(plugin.draw_cmd, draw_event)
+    check(len(chain_paths(draw_event)) >= 1, "个人模型可正常生成")
+    hist = await asyncio.to_thread(plugin._list_recent_images, 1)
+    check(
+        hist and hist[0]["model"] == "mock-2",
+        "生成时实际使用用户选择的模型",
+    )
+    check(
+        plugin.settings.primary.model == "mock-1",
+        "个人模型切换不影响全局模型",
+    )
+
+    async def delete_mock2():
+        return {"id": mock2_id}
+
+    plugin._json_body = delete_mock2
+    await plugin.api_delete_provider()
 
     print("== 风格管理 ==")
     style_res = await plugin.api_style_list()

@@ -21,11 +21,7 @@ import fake_boot  # noqa: F401,E402  # 提供 astrbot.api.logger
 from core.breaker import ProviderBreaker  # noqa: E402
 from core.config import ProviderProfile, RuntimeSettings  # noqa: E402
 from core.limits import LimitError, UsageLimiter  # noqa: E402
-from core.profiles import (  # noqa: E402
-    DEFAULT_PROFILE_ID,
-    ProfileStoreError,
-    ProviderProfileStore,
-)
+from core.catalog import CatalogError, ProviderCatalog  # noqa: E402
 from core.prompt import (  # noqa: E402
     build_prompt,
     join_parts,
@@ -346,59 +342,133 @@ def test_breaker():
     check(breaker.allow(key) and not breaker.snapshot(), "成功会清零失败计数")
 
 
-def test_profiles():
-    print("== 服务商线路 ==")
-    root = tempfile.mkdtemp(prefix="imggen_profiles_")
+def test_catalog():
+    print("== 模型目录 ==")
+    root = tempfile.mkdtemp(prefix="imggen_catalog_")
     path = os.path.join(root, "providers.json")
-    default = ProviderProfile(
+    seed = ProviderProfile(
         kind="mock", api_key="", base_url="", model="mock-1", quality="auto"
     )
-    store = ProviderProfileStore(path)
-    check(store.active_id == DEFAULT_PROFILE_ID, "默认线路为 default")
-    rows = store.summaries(default)
-    check(len(rows) == 1 and rows[0]["builtin"], "只有内置默认线路")
-    check(store.active_profile(default).kind == "mock", "默认线路映射插件配置")
+    catalog = ProviderCatalog(path, seed)
+    check(len(catalog.providers) == 1, "首次启动从插件配置生成提供商")
+    check(
+        catalog.active_model()["model"] == "mock-1",
+        "默认模型来自插件配置",
+    )
+    check(os.path.isfile(path), "模型目录写入 providers.json")
 
-    profile = ProviderProfile(
+    provider_id = catalog.add_provider(
+        name="OpenAI 官方",
         kind="openai",
-        api_key="sk-route-secret",
         base_url="https://api.example.com/v1",
-        model="gpt-image-1",
+        api_key="sk-catalog-secret",
         quality="high",
+        models=["gpt-image-1", "dall-e-3"],
     )
-    profile_id = store.create("OpenAI 官方", profile)
-    check(store.active_id == profile_id, "新建线路自动设为当前")
-    check(os.path.isfile(path), "线路写入 providers.json")
+    rows = catalog.all_models()
+    check(len(rows) == 3, "一个提供商可挂多个模型并汇总到大列表")
     check(
-        "sk-route-secret"
-        not in json.dumps(store.summaries(default), ensure_ascii=False),
-        "列表不返回密钥明文",
+        "sk-catalog-secret" not in json.dumps(rows, ensure_ascii=False),
+        "模型列表不返回密钥明文",
     )
-    check(
-        store.active_profile(default).model == "gpt-image-1", "当前线路返回自定义配置"
-    )
+    uid = catalog.uid(provider_id, "dall-e-3")
+    catalog.set_active(uid)
+    check(catalog.active_model()["model"] == "dall-e-3", "可切换全局模型")
 
-    store.set_active(DEFAULT_PROFILE_ID)
-    reloaded = ProviderProfileStore(path)
-    check(reloaded.active_id == DEFAULT_PROFILE_ID, "重启后当前线路保留")
-    check(len(reloaded.summaries(default)) == 2, "重启后自定义线路保留")
-    check(reloaded.find_by_name("OpenAI 官方") == profile_id, "可按名称查找线路")
+    user_key = "aiocqhttp:u1"
+    catalog.set_user_model(user_key, catalog.uid(provider_id, "gpt-image-1"))
+    check(
+        catalog.user_model(user_key)["model"] == "gpt-image-1",
+        "用户可单独选择模型",
+    )
+    check(
+        catalog.active_model()["model"] == "dall-e-3",
+        "用户切换不影响全局模型",
+    )
+    catalog.clear_user_model(user_key)
+    check(catalog.user_uid(user_key) == catalog.active_uid, "清除个人偏好后跟随全局")
+
+    check(
+        len(catalog.find_models("OpenAI 官方/dall-e-3")) == 1,
+        "可按 提供商/模型 精确查找",
+    )
+    check(len(catalog.find_models("dall-e-3")) == 1, "可按模型名查找")
+
+    reloaded = ProviderCatalog(path, seed)
+    check(reloaded.active_uid == uid, "重启后当前模型保留")
+    check(len(reloaded.all_models()) == 3, "重启后模型列表保留")
 
     try:
-        reloaded.create("OpenAI 官方", profile)
-        check(False, "重名线路应被拒绝")
-    except ProfileStoreError:
-        check(True, "重名线路被拒绝")
+        reloaded.add_provider(
+            name="OpenAI 官方",
+            kind="openai",
+            base_url="",
+            api_key="",
+            quality="auto",
+            models=["x"],
+        )
+        check(False, "重名提供商应被拒绝")
+    except CatalogError:
+        check(True, "重名提供商被拒绝")
+
+    reloaded.update_provider(
+        provider_id,
+        name="OpenAI 官方",
+        kind="openai",
+        base_url="",
+        api_key="",
+        quality="auto",
+        models=["gpt-image-1"],
+    )
+    check(
+        reloaded.active_model()["model"] == "gpt-image-1",
+        "删除当前模型后自动切到剩余模型",
+    )
+    reloaded.delete_provider(provider_id)
+    check(len(reloaded.providers) == 1, "可删除提供商")
 
     try:
-        reloaded.delete(DEFAULT_PROFILE_ID)
-        check(False, "默认线路不应可删除")
-    except ProfileStoreError:
-        check(True, "默认线路不可删除")
+        reloaded.delete_provider(reloaded.providers[0]["id"])
+        check(False, "最后一个提供商不应可删除")
+    except CatalogError:
+        check(True, "至少保留一个提供商")
 
-    reloaded.delete(profile_id)
-    check(len(reloaded.summaries(default)) == 1, "删除自定义线路后只剩默认")
-    check(reloaded.active_id == DEFAULT_PROFILE_ID, "删除后回到默认线路")
+    # v1 单模型线路迁移
+    v1_path = os.path.join(
+        tempfile.mkdtemp(prefix="imggen_catalog_v1_"), "providers.json"
+    )
+    with open(v1_path, "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "version": 1,
+                "active": "b",
+                "profiles": {
+                    "a": {
+                        "name": "OpenAI",
+                        "kind": "openai",
+                        "api_key": "sk-1",
+                        "base_url": "",
+                        "model": "gpt-image-1",
+                        "quality": "auto",
+                    },
+                    "b": {
+                        "name": "OpenAI",
+                        "kind": "openai",
+                        "api_key": "sk-1",
+                        "base_url": "",
+                        "model": "dall-e-3",
+                        "quality": "auto",
+                    },
+                },
+            },
+            fh,
+        )
+    migrated = ProviderCatalog(v1_path, seed)
+    check(len(migrated.all_models()) == 2, "v1 线路迁移为多模型提供商")
+    check(
+        migrated.active_model()["model"] == "dall-e-3",
+        "v1 当前模型迁移正确",
+    )
 
 
 def test_config():
@@ -460,7 +530,7 @@ def main():
     test_store()
     asyncio.run(_limits_case())
     test_breaker()
-    test_profiles()
+    test_catalog()
     test_config()
     print(f"\n全部通过：{passed} 项")
 

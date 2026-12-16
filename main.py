@@ -51,18 +51,13 @@ try:  # 作为包加载（正常安装方式）
         DEFAULT_BASE_URLS,
         DEFAULT_MODELS,
         PROVIDER_KINDS,
-        ProviderProfile,
         RuntimeSettings,
         as_bool,
         as_int,
         as_str,
     )
+    from .core.catalog import CatalogError, ProviderCatalog
     from .core.limits import LimitError, UsageLimiter
-    from .core.profiles import (
-        DEFAULT_PROFILE_ID,
-        ProfileStoreError,
-        ProviderProfileStore,
-    )
     from .core.prompt import (
         build_prompt,
         join_parts,
@@ -89,18 +84,13 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
         DEFAULT_BASE_URLS,
         DEFAULT_MODELS,
         PROVIDER_KINDS,
-        ProviderProfile,
         RuntimeSettings,
         as_bool,
         as_int,
         as_str,
     )
+    from core.catalog import CatalogError, ProviderCatalog  # type: ignore
     from core.limits import LimitError, UsageLimiter  # type: ignore
-    from core.profiles import (  # type: ignore
-        DEFAULT_PROFILE_ID,
-        ProfileStoreError,
-        ProviderProfileStore,
-    )
     from core.prompt import (  # type: ignore
         build_prompt,
         join_parts,
@@ -122,7 +112,7 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
     from core.styles import BUILTIN_STYLES, Style, StyleBook  # type: ignore
 
 PLUGIN_NAME = "astrbot_plugin_imggen"
-PLUGIN_VERSION = "1.5.0"
+PLUGIN_VERSION = "2.0.0"
 COMMAND_NAMES = ("画", "绘画", "画图", "生图", "draw", "imagine", "绘制")
 STYLE_COMMAND_NAMES = ("画风", "风格", "画风列表")
 STATUS_COMMAND_NAMES = ("画状态", "生图状态", "绘图状态")
@@ -148,7 +138,7 @@ USAGE = (
     "/画 赛博朋克 雨夜街景 --比例 16:9 --n 2\n"
     "/画风 看全部风格 · /画状态 看配额 · /画清理 清理旧图\n"
     "/画任务 看后台任务 · /画取消 <编号|全部> 取消任务\n"
-    "/画服务商 查看线路 · /画服务商 <名称> 切换线路 · /画模型 <模型> 切换模型（管理员）"
+    "/画服务商 查看提供商 · /画模型 看全部模型 · /画模型 <编号|模型名> 切换自己的模型"
 )
 
 # ---------- 工作台「设置」可编辑项 ----------
@@ -256,7 +246,7 @@ class ImageGenPlugin(Star):
         self._limiter: UsageLimiter | None = None
         self._breaker = ProviderBreaker(threshold=3, cooldown=120.0)
         self._chain: list = []
-        self._profile_store_obj: ProviderProfileStore | None = None
+        self._catalog_obj: ProviderCatalog | None = None
         self._http: object | None = None
         self._data_dir_path: Path | None = None
         self._last_cleanup = 0.0
@@ -300,23 +290,45 @@ class ImageGenPlugin(Star):
             self._data_dir_path = path
         return self._data_dir_path
 
-    def _profile_store(self) -> ProviderProfileStore:
-        if self._profile_store_obj is None:
-            self._profile_store_obj = ProviderProfileStore(
-                self._data_dir() / "providers.json"
+    def _catalog(self) -> ProviderCatalog:
+        if self._catalog_obj is None:
+            seed = RuntimeSettings.from_mapping(self.config).primary
+            self._catalog_obj = ProviderCatalog(
+                self._data_dir() / "providers.json", seed
             )
-        return self._profile_store_obj
+        return self._catalog_obj
 
     def _refresh_effective_settings(self) -> RuntimeSettings:
-        """把“当前线路”叠加到插件配置的主服务商上。"""
+        """把模型目录的全局当前模型叠加到插件配置上。"""
         base = RuntimeSettings.from_mapping(self.config)
         try:
-            primary = self._profile_store().active_profile(base.primary)
+            catalog = self._catalog()
+            resolved = catalog.resolve(catalog.active_uid)
+            primary = resolved[0] if resolved is not None else base.primary
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[imggen] 读取当前服务商线路失败，回退插件配置：{exc!r}")
+            logger.warning(f"[imggen] 读取模型目录失败，回退插件配置：{exc!r}")
             primary = base.primary
         self.settings = replace(base, primary=primary)
         return self.settings
+
+    def _effective_for_user(
+        self, user_key: str
+    ) -> tuple[RuntimeSettings, list, dict | None]:
+        """按用户偏好解析当前模型；返回 (settings, chain, model_info)。"""
+        try:
+            catalog = self._catalog()
+            uid = catalog.user_uid(user_key)
+            resolved = catalog.resolve(uid)
+            if resolved is None:
+                return self.settings, self._chain, None
+            profile, info = resolved
+            if uid == catalog.active_uid:
+                return self.settings, self._chain, info
+            settings = replace(self.settings, primary=profile)
+            return settings, build_chain(settings), info
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[imggen] 解析用户模型失败，使用全局模型：{exc!r}")
+            return self.settings, self._chain, None
 
     def _ensure(self) -> None:
         """懒加载风格库/存储/限流器/服务商链。"""
@@ -835,14 +847,18 @@ class ImageGenPlugin(Star):
         ratio: str,
         *,
         reference: ReferenceImage | None = None,
+        settings: RuntimeSettings | None = None,
+        chain: list | None = None,
     ) -> list[ImageResult]:
         self._ensure()
-        if not self._chain:
+        settings = settings or self.settings
+        chain = self._chain if chain is None else chain
+        if not chain:
             raise ProviderError(self._config_hint(), retryable=False)
 
         session = await self._http_session()
         errors: list[tuple[str, ProviderError]] = []
-        for provider in self._chain:
+        for provider in chain:
             if reference is not None and not getattr(provider, "supports_edit", False):
                 errors.append(
                     (
@@ -853,7 +869,7 @@ class ImageGenPlugin(Star):
                         ),
                     )
                 )
-                if not self.settings.fallback_on_error:
+                if not settings.fallback_on_error:
                     break
                 continue
             key = self._provider_key(provider)
@@ -867,7 +883,7 @@ class ImageGenPlugin(Star):
                         ),
                     )
                 )
-                if not self.settings.fallback_on_error:
+                if not settings.fallback_on_error:
                     break
                 continue
             try:
@@ -895,7 +911,7 @@ class ImageGenPlugin(Star):
                     f"[imggen] 服务商 {provider.kind} 生成失败：{exc.message}"
                 )
                 errors.append((provider.kind, exc))
-                if not self.settings.fallback_on_error:
+                if not settings.fallback_on_error:
                     break
             except Exception as exc:  # noqa: BLE001 - 适配器不应抛出其它异常
                 self._breaker.record_failure(key)
@@ -906,7 +922,7 @@ class ImageGenPlugin(Star):
                         ProviderError(f"内部错误：{exc.__class__.__name__}"),
                     )
                 )
-                if not self.settings.fallback_on_error:
+                if not settings.fallback_on_error:
                     break
 
         if not errors:
@@ -1189,9 +1205,9 @@ class ImageGenPlugin(Star):
         done = asyncio.Event()
         heartbeat = asyncio.create_task(self._tool_heartbeat(umo, started, done))
         try:
-            settings = self.settings
+            settings, chain, model_info = self._effective_for_user(user_key)
             negative_hint = settings.negative_as_hint and not (
-                self._chain and getattr(self._chain[0], "supports_negative", False)
+                chain and getattr(chain[0], "supports_negative", False)
             )
             prompt_for_generation = await self._enhance_prompt(text, umo)
             final_prompt, negative = build_prompt(
@@ -1201,12 +1217,19 @@ class ImageGenPlugin(Star):
                 180.0,
                 min(
                     420.0,
-                    settings.request_timeout * (max(1, len(self._chain)) + 1) + 30,
+                    settings.request_timeout * (max(1, len(chain)) + 1) + 30,
                 ),
             )
             try:
                 results = await asyncio.wait_for(
-                    self._create_images(final_prompt, negative, count, ratio),
+                    self._create_images(
+                        final_prompt,
+                        negative,
+                        count,
+                        ratio,
+                        settings=settings,
+                        chain=chain,
+                    ),
                     timeout=budget,
                 )
             except asyncio.TimeoutError:
@@ -1221,6 +1244,7 @@ class ImageGenPlugin(Star):
                 count=count,
                 final_prompt=final_prompt,
                 source="tool",
+                model_info=model_info,
             )
             paths = await asyncio.to_thread(self._save_results, results, meta)
             elapsed = time.monotonic() - started
@@ -1434,6 +1458,7 @@ class ImageGenPlugin(Star):
             return
         user_key = self._user_key(event)
         umo = str(getattr(event, "unified_msg_origin", "") or "")
+        eff_settings, eff_chain, model_info = self._effective_for_user(user_key)
 
         try:
             await limiter.acquire(user_key)
@@ -1450,8 +1475,8 @@ class ImageGenPlugin(Star):
                     f"🎨 正在{action} · {style.name} · {spec.ratio} · {spec.count} 张…"
                 )
 
-            negative_hint = self.settings.negative_as_hint and not (
-                self._chain and getattr(self._chain[0], "supports_negative", False)
+            negative_hint = eff_settings.negative_as_hint and not (
+                eff_chain and getattr(eff_chain[0], "supports_negative", False)
             )
             prompt_for_generation = (
                 spec.prompt
@@ -1462,7 +1487,13 @@ class ImageGenPlugin(Star):
                 style, prompt_for_generation, negative_as_hint=negative_hint
             )
             results = await self._create_images(
-                final_prompt, negative, spec.count, spec.ratio, reference=reference
+                final_prompt,
+                negative,
+                spec.count,
+                spec.ratio,
+                reference=reference,
+                settings=eff_settings,
+                chain=eff_chain,
             )
             meta = self._history_meta(
                 prompt=spec.prompt,
@@ -1472,6 +1503,7 @@ class ImageGenPlugin(Star):
                 final_prompt=final_prompt,
                 edited=reference is not None,
                 source="chat",
+                model_info=model_info,
             )
             paths = await asyncio.to_thread(self._save_results, results, meta)
             elapsed = time.monotonic() - started
@@ -1513,9 +1545,10 @@ class ImageGenPlugin(Star):
         apis = [
             ("state", self.api_state, ["GET"], "工作台状态"),
             ("settings", self.api_settings, ["GET"], "读取可编辑设置"),
-            ("save_settings", self.api_save_settings, ["POST"], "保存服务商与默认设置"),
-            ("switch_profile", self.api_switch_profile, ["POST"], "切换服务商线路"),
-            ("delete_profile", self.api_delete_profile, ["POST"], "删除服务商线路"),
+            ("save_settings", self.api_save_settings, ["POST"], "保存默认设置"),
+            ("switch_model", self.api_switch_model, ["POST"], "切换全局模型"),
+            ("save_provider", self.api_save_provider, ["POST"], "新增或编辑提供商"),
+            ("delete_provider", self.api_delete_provider, ["POST"], "删除提供商"),
             ("style_list", self.api_style_list, ["GET"], "风格管理列表"),
             ("save_style", self.api_save_style, ["POST"], "新建或编辑风格"),
             (
@@ -1727,7 +1760,12 @@ class ImageGenPlugin(Star):
         final_prompt: str = "",
         edited: bool = False,
         source: str = "",
+        model_info: dict | None = None,
     ) -> dict:
+        provider = (model_info or {}).get("kind") or self.settings.primary.kind
+        model = (model_info or {}).get(
+            "model"
+        ) or self.settings.primary.resolved_model()
         return {
             "prompt": truncate(prompt, 500),
             "final_prompt": truncate(final_prompt, 800),
@@ -1735,8 +1773,8 @@ class ImageGenPlugin(Star):
             "style": style.name,
             "ratio": ratio,
             "count": int(count or 1),
-            "provider": self.settings.primary.kind,
-            "model": self.settings.primary.resolved_model(),
+            "provider": provider,
+            "model": model,
             "edited": bool(edited),
             "source": source,
             "created_at": int(time.time()),
@@ -1778,7 +1816,7 @@ class ImageGenPlugin(Star):
         self._styles = None
         self._store = None
         self._chain = []
-        self._profile_store_obj = None
+        self._catalog_obj = None
         self._breaker.reset()
         self._ensure()
 
@@ -1865,49 +1903,22 @@ class ImageGenPlugin(Star):
             return self._web_err("状态读取失败，请查看 AstrBot 日志")
 
     async def api_settings(self):
-        """返回工作台可编辑的设置；密钥只返回掩码。"""
+        """返回模型大列表、提供商配置与全局默认值；密钥只返回掩码。"""
         try:
             self._ensure()
             settings = self.settings
             book = self._stylebook()
-            store = self._profile_store()
-            base_primary = RuntimeSettings.from_mapping(self.config).primary
+            catalog = self._catalog()
 
-            provider = settings.primary.kind
-            raw_model = settings.primary.model
-            raw_base = settings.primary.base_url
-            profiles = store.summaries(base_primary)
-            for row in profiles:
-                if row["id"] == DEFAULT_PROFILE_ID:
-                    key = base_primary.api_key
-                else:
-                    profile = store.get(row["id"])
-                    key = profile.api_key if profile is not None else ""
-                row["api_key_masked"] = _mask_secret(key)
-            active_profile = store.active_id
-            active_profile_name = next(
-                (row["name"] for row in profiles if row["id"] == active_profile),
-                "",
-            )
-
-            raw_backup_provider = as_str(
-                _config_value(self.config, "backup_provider", "mock")
-            ).lower()
-            backup_provider = (
-                raw_backup_provider if raw_backup_provider in PROVIDER_KINDS else "mock"
-            )
-            backup_key = (
-                settings.backup.api_key
-                if settings.backup is not None
-                else as_str(_config_value(self.config, "backup_api_key", ""))
-                or as_str(os.environ.get("IMGGEN_BACKUP_API_KEY", ""))
-            )
-
-            styles = [
-                {"id": style.id, "name": style.name, "category": style.category}
-                for style in book.styles.values()
-            ]
-            providers = [
+            providers = []
+            for row in catalog.providers_summary():
+                edit = catalog.provider_edit_data(row["id"]) or {}
+                item = dict(row)
+                item["api_key_masked"] = _mask_secret(edit.get("api_key", ""))
+                providers.append(item)
+            models = catalog.all_models()
+            active = catalog.active_model() or {}
+            provider_kinds = [
                 {
                     "id": kind,
                     "label": _PROVIDER_LABELS.get(kind, kind),
@@ -1920,22 +1931,28 @@ class ImageGenPlugin(Star):
                 }
                 for kind in PROVIDER_KINDS
             ]
+            backup_provider = as_str(
+                _config_value(self.config, "backup_provider", "mock")
+            ).lower()
+            if backup_provider not in PROVIDER_KINDS:
+                backup_provider = "mock"
+            backup_key = (
+                settings.backup.api_key
+                if settings.backup is not None
+                else as_str(_config_value(self.config, "backup_api_key", ""))
+                or as_str(os.environ.get("IMGGEN_BACKUP_API_KEY", ""))
+            )
+            styles = [
+                {"id": style.id, "name": style.name, "category": style.category}
+                for style in book.styles.values()
+            ]
             return self._web_ok(
                 {
-                    "provider": provider,
-                    "model": raw_model or DEFAULT_MODELS.get(provider, ""),
-                    "base_url": raw_base
-                    or (
-                        ""
-                        if provider == "mock"
-                        else DEFAULT_BASE_URLS.get(provider, "")
-                    ),
-                    "api_key_masked": _mask_secret(settings.primary.api_key),
-                    "has_api_key": bool(settings.primary.api_key),
-                    "quality": settings.primary.quality or "auto",
-                    "profiles": profiles,
-                    "active_profile": active_profile,
-                    "active_profile_name": active_profile_name,
+                    "models": models,
+                    "providers": providers,
+                    "active_uid": catalog.active_uid,
+                    "active_model": active,
+                    "provider_kinds": provider_kinds,
                     "openai_response_format": settings.openai_response_format,
                     "backup_enabled": as_bool(
                         _config_value(self.config, "backup_enabled", False), False
@@ -1963,7 +1980,6 @@ class ImageGenPlugin(Star):
                     "prompt_enhance_timeout": settings.prompt_enhance_timeout,
                     "ratios": list(RATIOS.keys()),
                     "styles": styles,
-                    "providers": providers,
                     "quality_options": list(_QUALITY_OPTIONS),
                     "response_formats": list(_RESPONSE_FORMATS),
                 }
@@ -1973,62 +1989,13 @@ class ImageGenPlugin(Star):
             return self._web_err("设置读取失败，请查看 AstrBot 日志")
 
     async def api_save_settings(self):
-        """保存服务商/模型/密钥与生成默认值，并立即重载。"""
+        """保存全局默认值、备用线路和提示词增强设置。"""
         try:
             payload = await self._json_body()
             self._ensure()
             settings = self.settings
             book = self._stylebook()
-            store = self._profile_store()
-            base_primary = RuntimeSettings.from_mapping(self.config).primary
-            target_id = (
-                as_str(payload.get("profile_id", store.active_id)) or store.active_id
-            )
-            action = as_str(payload.get("profile_action", "save")).lower() or "save"
-            profile_name = as_str(payload.get("profile_name", ""))
-            target_profile = (
-                None if target_id == DEFAULT_PROFILE_ID else store.get(target_id)
-            )
-            if action not in ("save", "create"):
-                return self._web_err("不支持的线路操作")
-            if action == "create" and not profile_name:
-                return self._web_err("请填写新线路名称")
-            if (
-                action == "save"
-                and target_id != DEFAULT_PROFILE_ID
-                and target_profile is None
-            ):
-                return self._web_err("线路不存在，请刷新后重试")
 
-            provider = as_str(payload.get("provider", settings.primary.kind)).lower()
-            if provider not in PROVIDER_KINDS:
-                return self._web_err(f"不支持的服务商：{truncate(provider, 40)}")
-
-            model = as_str(payload.get("model", ""))[:200]
-            base_url = as_str(payload.get("base_url", ""))[:500]
-            if base_url and not base_url.lower().startswith(("http://", "https://")):
-                return self._web_err(
-                    "接口地址必须以 http:// 或 https:// 开头（留空使用官方默认）"
-                )
-
-            api_key = as_str(payload.get("api_key", ""))
-            if len(api_key) > 500:
-                return self._web_err("API Key 过长，请检查是否粘贴了多余内容")
-            clear_key = as_bool(payload.get("clear_api_key", False), False)
-            existing_source = (
-                base_primary if target_id == DEFAULT_PROFILE_ID else target_profile
-            )
-            same_provider = (
-                existing_source is not None and existing_source.kind == provider
-            )
-            existing_key = existing_source.api_key if same_provider else ""
-            effective_key = api_key or ("" if clear_key else existing_key)
-
-            quality = as_str(
-                payload.get("quality", settings.primary.quality or "auto")
-            ).lower()
-            if quality not in _QUALITY_OPTIONS:
-                return self._web_err("画质选项不合法")
             response_format = as_str(
                 payload.get("openai_response_format", settings.openai_response_format)
             ).lower()
@@ -2102,37 +2069,6 @@ class ImageGenPlugin(Star):
             elif clear_backup_key:
                 updates["backup_api_key"] = ""
 
-            profile = ProviderProfile(
-                kind=provider,
-                api_key=effective_key,
-                base_url=base_url,
-                model=model,
-                quality=quality,
-            )
-            active_profile_id = target_id
-            try:
-                if action == "create":
-                    active_profile_id = store.create(profile_name, profile)
-                elif target_id == DEFAULT_PROFILE_ID:
-                    updates.update(
-                        {
-                            "provider": provider,
-                            "model": model,
-                            "base_url": base_url,
-                            "quality": quality,
-                        }
-                    )
-                    if api_key:
-                        updates["api_key"] = api_key
-                    elif clear_key or base_primary.kind != provider:
-                        updates["api_key"] = ""
-                else:
-                    store.update(target_id, profile)
-                if action == "save":
-                    store.set_active(target_id)
-            except ProfileStoreError as exc:
-                return self._web_err(exc.message)
-
             try:
                 for key, value in updates.items():
                     self.config[key] = value
@@ -2140,50 +2076,21 @@ class ImageGenPlugin(Star):
                 logger.error(f"[imggen] 写入插件配置失败：{exc!r}")
                 return self._web_err("写入插件配置失败，请查看 AstrBot 日志")
 
-            persisted = True
-            warning = ""
-            saver = getattr(self.config, "save_config", None)
-            if callable(saver):
-                try:
-                    if asyncio.iscoroutinefunction(saver):
-                        await saver()
-                    else:
-                        await asyncio.to_thread(saver)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"[imggen] 配置文件保存失败：{exc!r}")
-                    persisted = False
-                    warning = "设置已生效，但写回配置文件失败，重启后可能丢失"
-            else:
-                persisted = False
-                warning = (
-                    "设置已生效，但当前 AstrBot 不支持写回配置，重启后可能恢复原值"
-                )
-
+            persisted, warning = await self._save_config_file()
             self._apply_reload()
             ready = self.settings.chain_ready()
             if not ready:
                 warning = (
                     warning + "；" if warning else ""
-                ) + "服务商尚未配置完整（检查 API Key / 模型）"
+                ) + "当前模型尚未配置完整（检查 API Key / 模型）"
+            catalog = self._catalog()
             return self._web_ok(
                 {
                     "persisted": persisted,
                     "warning": warning,
                     "ready": ready,
-                    "provider": self.settings.primary.kind,
-                    "model": self.settings.primary.resolved_model(),
-                    "base_url": self.settings.primary.resolved_base_url(),
-                    "backup": bool(self.settings.backup),
-                    "profile_id": active_profile_id,
-                    "profile_name": next(
-                        (
-                            row["name"]
-                            for row in store.summaries(base_primary)
-                            if row["id"] == active_profile_id
-                        ),
-                        "",
-                    ),
-                    "profiles": store.summaries(base_primary),
+                    "active_model": catalog.active_model() or {},
+                    "active_uid": catalog.active_uid,
                     "default_style": self.settings.default_style,
                     "default_ratio": self.settings.default_ratio,
                     "default_images": self.settings.default_images,
@@ -2193,64 +2100,149 @@ class ImageGenPlugin(Star):
             logger.error(f"[imggen] 保存设置失败：{exc!r}")
             return self._web_err("保存设置失败，请查看 AstrBot 日志")
 
-    async def api_switch_profile(self):
-        """切换当前使用的服务商线路。"""
+    async def api_switch_model(self):
+        """切换全局当前模型（WebUI 大列表用）。"""
         try:
             payload = await self._json_body()
             self._ensure()
-            store = self._profile_store()
-            raw = as_str(
-                payload.get("profile_id")
-                or payload.get("profile")
-                or payload.get("name")
-            )
-            target = store.find_by_name(raw) if raw else None
-            if target is None:
-                return self._web_err("线路不存在，请刷新后重试")
+            catalog = self._catalog()
+            uid = as_str(payload.get("uid") or payload.get("model_uid"))
+            if not uid:
+                query = as_str(payload.get("query") or payload.get("model"))
+                matches = catalog.find_models(query) if query else []
+                if len(matches) == 1:
+                    uid = matches[0]["uid"]
+            if not uid:
+                return self._web_err("请选择一个模型")
             try:
-                store.set_active(target)
-            except ProfileStoreError as exc:
+                catalog.set_active(uid)
+            except CatalogError as exc:
                 return self._web_err(exc.message)
             self._apply_reload()
             return self._web_ok(
                 {
                     "ready": self.settings.chain_ready(),
-                    "profile_id": target,
-                    "provider": self.settings.primary.kind,
-                    "model": self.settings.primary.resolved_model(),
-                    "base_url": self.settings.primary.resolved_base_url(),
+                    "active_uid": catalog.active_uid,
+                    "active_model": catalog.active_model() or {},
+                    "models": catalog.all_models(),
                 }
             )
         except Exception as exc:  # noqa: BLE001
-            logger.error(f"[imggen] 切换服务商线路失败：{exc!r}")
-            return self._web_err("切换线路失败，请查看 AstrBot 日志")
+            logger.error(f"[imggen] 切换模型失败：{exc!r}")
+            return self._web_err("切换模型失败，请查看 AstrBot 日志")
 
-    async def api_delete_profile(self):
-        """删除一条自定义服务商线路。"""
+    async def api_save_provider(self):
+        """新增或编辑一个模型提供商（可挂多个模型）。"""
         try:
             payload = await self._json_body()
             self._ensure()
-            store = self._profile_store()
-            raw = as_str(payload.get("profile_id") or payload.get("profile"))
-            target = store.find_by_name(raw) if raw else None
-            if target is None:
-                return self._web_err("线路不存在，请刷新后重试")
+            catalog = self._catalog()
+            provider_id = as_str(payload.get("id"))
+            existing = catalog.provider_edit_data(provider_id) if provider_id else None
+            if provider_id and existing is None:
+                return self._web_err("提供商不存在，请刷新后重试")
+
+            name = as_str(payload.get("name"))[:60]
+            kind = as_str(payload.get("kind")).lower()
+            if kind not in PROVIDER_KINDS:
+                return self._web_err(f"不支持的服务商类型：{truncate(kind, 30)}")
+            base_url = as_str(payload.get("base_url"))[:500]
+            quality = as_str(payload.get("quality", "auto")).lower() or "auto"
+            if quality not in _QUALITY_OPTIONS:
+                return self._web_err("画质选项不合法")
+            api_key = as_str(payload.get("api_key"))
+            if len(api_key) > 500:
+                return self._web_err("API Key 过长，请检查是否粘贴了多余内容")
+            clear_key = as_bool(payload.get("clear_api_key", False), False)
+            if existing is None:
+                effective_key = api_key
+            elif api_key:
+                effective_key = api_key
+            elif clear_key:
+                effective_key = ""
+            else:
+                effective_key = existing["api_key"]
+
+            raw_models = payload.get("models")
             try:
-                store.delete(target)
-            except ProfileStoreError as exc:
+                if provider_id:
+                    catalog.update_provider(
+                        provider_id,
+                        name=name,
+                        kind=kind,
+                        base_url=base_url,
+                        api_key=effective_key,
+                        quality=quality,
+                        models=raw_models,
+                    )
+                    message = "提供商已更新"
+                else:
+                    provider_id = catalog.add_provider(
+                        name=name,
+                        kind=kind,
+                        base_url=base_url,
+                        api_key=effective_key,
+                        quality=quality,
+                        models=raw_models,
+                    )
+                    message = "提供商已添加"
+            except CatalogError as exc:
                 return self._web_err(exc.message)
             self._apply_reload()
+            catalog = self._catalog()
+            providers = []
+            for row in catalog.providers_summary():
+                edit = catalog.provider_edit_data(row["id"]) or {}
+                item = dict(row)
+                item["api_key_masked"] = _mask_secret(edit.get("api_key", ""))
+                providers.append(item)
             return self._web_ok(
                 {
+                    "message": message,
+                    "provider": next(
+                        (item for item in providers if item["id"] == provider_id), None
+                    ),
+                    "providers": providers,
+                    "models": catalog.all_models(),
+                    "active_uid": catalog.active_uid,
+                    "active_model": catalog.active_model() or {},
                     "ready": self.settings.chain_ready(),
-                    "active_profile": self._profile_store().active_id,
-                    "provider": self.settings.primary.kind,
-                    "model": self.settings.primary.resolved_model(),
                 }
             )
         except Exception as exc:  # noqa: BLE001
-            logger.error(f"[imggen] 删除服务商线路失败：{exc!r}")
-            return self._web_err("删除线路失败，请查看 AstrBot 日志")
+            logger.error(f"[imggen] 保存提供商失败：{exc!r}")
+            return self._web_err("保存提供商失败，请查看 AstrBot 日志")
+
+    async def api_delete_provider(self):
+        try:
+            payload = await self._json_body()
+            self._ensure()
+            catalog = self._catalog()
+            provider_id = as_str(payload.get("id"))
+            try:
+                catalog.delete_provider(provider_id)
+            except CatalogError as exc:
+                return self._web_err(exc.message)
+            self._apply_reload()
+            catalog = self._catalog()
+            providers = []
+            for row in catalog.providers_summary():
+                edit = catalog.provider_edit_data(row["id"]) or {}
+                item = dict(row)
+                item["api_key_masked"] = _mask_secret(edit.get("api_key", ""))
+                providers.append(item)
+            return self._web_ok(
+                {
+                    "providers": providers,
+                    "models": catalog.all_models(),
+                    "active_uid": catalog.active_uid,
+                    "active_model": catalog.active_model() or {},
+                    "ready": self.settings.chain_ready(),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[imggen] 删除提供商失败：{exc!r}")
+            return self._web_err("删除提供商失败，请查看 AstrBot 日志")
 
     async def api_style_list(self):
         try:
@@ -2600,20 +2592,24 @@ class ImageGenPlugin(Star):
         """查看当前服务商、队列、额度与本地存储状态。"""
         try:
             self._ensure()
-            settings = self.settings
+            user_key = self._user_key(event)
+            catalog = self._catalog()
+            eff_settings, _chain, user_info = self._effective_for_user(user_key)
+            active_info = catalog.active_model() or {}
             lines = ["【绘影生图 · 状态】", f"版本：{PLUGIN_VERSION}"]
-            try:
-                store = self._profile_store()
-                rows = store.summaries(
-                    RuntimeSettings.from_mapping(self.config).primary
+            if user_info:
+                personal = catalog.user_uid(user_key) != catalog.active_uid
+                suffix = "（个人）" if personal else "（跟随全局）"
+                lines.append(
+                    f"我的模型：{user_info['provider_name']} · "
+                    f"{user_info['kind']} · {user_info['model']}{suffix}"
                 )
-                active_row = next(
-                    (row for row in rows if row["id"] == store.active_id), None
+            if active_info:
+                lines.append(
+                    f"全局模型：{active_info['provider_name']} · "
+                    f"{active_info['kind']} · {active_info['model']}"
                 )
-                if active_row is not None:
-                    lines.append(f"线路：{active_row['name']}（{active_row['id']}）")
-            except Exception:  # noqa: BLE001 - 状态展示不应影响主流程
-                pass
+            settings = eff_settings
             lines.append(
                 f"服务商：{settings.primary.describe()}"
                 f"（{'可用' if settings.primary.ready() else '未配置完整'}）"
@@ -2662,114 +2658,163 @@ class ImageGenPlugin(Star):
 
     @filter.command("画服务商", alias={"生图服务商", "画线路", "切换服务商"})
     async def providers_cmd(self, event: AstrMessageEvent):
-        """查看或切换服务商线路：/画服务商 [名称]。"""
+        """查看提供商，或切换到某个提供商的第一个模型。"""
         try:
             self._ensure()
-            store = self._profile_store()
-            base_primary = RuntimeSettings.from_mapping(self.config).primary
-            rows = store.summaries(base_primary)
+            catalog = self._catalog()
+            user_key = self._user_key(event)
             raw = strip_command(
                 self._message_text(event), PROVIDER_COMMAND_NAMES
             ).strip()
-
             if not raw or raw.lower() in ("列表", "list", "ls", "状态"):
-                lines = ["【绘影生图 · 服务商线路】"]
-                for row in rows:
-                    mark = "●" if row["active"] else "○"
-                    key_state = "已配密钥" if row["has_key"] else "无密钥"
-                    if row["kind"] == "mock":
-                        key_state = "离线"
+                lines = ["【绘影生图 · 提供商】"]
+                current_provider = (catalog.user_model(user_key) or {}).get(
+                    "provider_id", ""
+                )
+                for row in catalog.providers_summary():
+                    mark = "●" if row["id"] == current_provider else "○"
                     lines.append(
-                        f"{mark} {row['name']}（{row['id']}）· "
-                        f"{row['kind']} · {row['model'] or '默认模型'} · {key_state}"
+                        f"{mark} {row['name']}（{row['id']}）· {row['kind']} · "
+                        f"{row['model_count']} 个模型"
                     )
-                lines.append("切换：/画服务商 <名称>（管理员）")
+                    lines.append("   " + "、".join(row["models"][:8]))
+                lines.append(
+                    "切换：/画服务商 <名称> 用该提供商第一个模型；/画模型 查看所有模型"
+                )
                 yield event.plain_result("\n".join(lines))
                 return
 
-            if not self._is_admin(event):
-                yield event.plain_result("🔒 仅管理员可切换全局服务商线路。")
+            global_switch = False
+            query = raw
+            for prefix in ("全局 ", "全局"):
+                if query.startswith(prefix):
+                    global_switch = True
+                    query = query[len(prefix) :].strip()
+                    break
+            if global_switch and not self._is_admin(event):
+                yield event.plain_result("🔒 仅管理员可切换全局模型。")
                 return
-            target = store.find_by_name(raw)
+            target = None
+            lowered = query.casefold()
+            for row in catalog.providers_summary():
+                if row["id"].casefold() == lowered or row["name"].casefold() == lowered:
+                    target = row
+                    break
             if target is None:
                 yield event.plain_result(
-                    f"没找到线路「{truncate(raw, 40)}」，发送 /画服务商 查看列表。"
+                    f"没找到提供商「{truncate(query, 40)}」，发送 /画服务商 查看列表。"
                 )
                 return
-            store.set_active(target)
-            self._apply_reload()
-            active = self.settings.primary
-            active_name = next(
-                (
-                    row["name"]
-                    for row in store.summaries(base_primary)
-                    if row["id"] == target
-                ),
-                raw,
-            )
-            yield event.plain_result(
-                f"✅ 已切换到线路「{active_name}」：{active.describe()}"
-                f"（{'可用' if active.ready() else '配置不完整'}）"
-            )
-        except ProfileStoreError as exc:
+            uid = catalog.uid(target["id"], target["models"][0])
+            if global_switch:
+                catalog.set_active(uid)
+                self._apply_reload()
+                message = (
+                    f"✅ 全局模型已切换到：{target['name']} · {target['models'][0]}"
+                )
+            else:
+                catalog.set_user_model(user_key, uid)
+                message = (
+                    f"✅ 你的模型已切换到：{target['name']} · {target['models'][0]}"
+                )
+            yield event.plain_result(message)
+        except CatalogError as exc:
             yield event.plain_result(f"❌ {exc.message}")
         except Exception as exc:  # noqa: BLE001
-            logger.error(f"[imggen] 切换服务商线路失败：{exc!r}")
-            yield event.plain_result("❌ 切换线路失败，请查看日志。")
+            logger.error(f"[imggen] 切换提供商失败：{exc!r}")
+            yield event.plain_result("❌ 切换提供商失败，请查看日志。")
 
     @filter.command("画模型", alias={"生图模型", "切换模型", "画模型列表"})
     async def models_cmd(self, event: AstrMessageEvent):
-        """查看或切换当前线路的模型：/画模型 [模型名]。"""
+        """查看所有模型，或切换自己的模型：/画模型 <编号|模型名|提供商/模型>。"""
         try:
             self._ensure()
-            settings = self.settings
-            store = self._profile_store()
-            kind = settings.primary.kind
-            current = settings.primary.resolved_model()
+            catalog = self._catalog()
+            user_key = self._user_key(event)
+            rows = catalog.all_models()
+            current_uid = catalog.user_uid(user_key)
             raw = strip_command(self._message_text(event), MODEL_COMMAND_NAMES).strip()
 
             if not raw or raw.lower() in ("列表", "list", "ls"):
-                candidates = list(_PROVIDER_MODELS.get(kind, ()))
-                if current and current not in candidates:
-                    candidates.insert(0, current)
-                lines = [f"【绘影生图 · 模型】当前线路：{kind} · {current}"]
-                for model in candidates:
-                    lines.append(("● " if model == current else "○ ") + model)
-                lines.append("切换：/画模型 <模型名>（管理员）")
+                lines = ["【绘影生图 · 模型列表】"]
+                for index, row in enumerate(rows, 1):
+                    mark = "●" if row["uid"] == current_uid else "○"
+                    lines.append(
+                        f"{mark} {index}. {row['provider_name']} · "
+                        f"{row['model']}（{row['kind']}）"
+                    )
+                current = catalog.model_info(current_uid) or {}
+                if current:
+                    personal = current_uid != catalog.active_uid
+                    suffix = "（个人）" if personal else "（全局）"
+                    lines.append(
+                        f"当前：{current['provider_name']} · {current['model']}{suffix}"
+                    )
+                lines.append(
+                    "切换：/画模型 <编号|模型名|提供商/模型>（个人）；"
+                    "管理员加「全局」前缀切全局；/画模型 默认 恢复跟随全局"
+                )
                 yield event.plain_result("\n".join(lines))
                 return
 
-            if not self._is_admin(event):
-                yield event.plain_result("🔒 仅管理员可切换全局生图模型。")
+            if raw in ("默认", "跟随全局", "重置", "reset", "default"):
+                catalog.clear_user_model(user_key)
+                info = catalog.active_model() or {}
+                yield event.plain_result(
+                    f"✅ 已恢复跟随全局模型：{info.get('provider_name', '')} · "
+                    f"{info.get('model', '')}"
+                )
                 return
-            model = raw[:200]
-            if model == current:
-                yield event.plain_result(f"当前已经是模型「{model}」。")
+
+            global_switch = False
+            query = raw
+            for prefix in ("全局 ", "全局"):
+                if query.startswith(prefix):
+                    global_switch = True
+                    query = query[len(prefix) :].strip()
+                    break
+            if global_switch and not self._is_admin(event):
+                yield event.plain_result("🔒 仅管理员可切换全局模型。")
                 return
-            warning = ""
-            active_id = store.active_id
-            if active_id == DEFAULT_PROFILE_ID:
-                self.config["model"] = model
-                _persisted, warning = await self._save_config_file()
+
+            match: dict | None = None
+            if query.isdigit():
+                index = int(query)
+                if 1 <= index <= len(rows):
+                    match = rows[index - 1]
+            if match is None:
+                candidates = catalog.find_models(query)
+                if len(candidates) == 1:
+                    match = candidates[0]
+                elif len(candidates) > 1:
+                    preview = "、".join(
+                        f"{row['provider_name']}/{row['model']}"
+                        for row in candidates[:6]
+                    )
+                    yield event.plain_result(
+                        f"匹配到多个模型：{preview}。\n"
+                        "请用编号，或「提供商/模型」精确指定。"
+                    )
+                    return
+            if match is None:
+                yield event.plain_result(
+                    f"没找到模型「{truncate(query, 40)}」，发送 /画模型 查看列表。"
+                )
+                return
+            if global_switch:
+                catalog.set_active(match["uid"])
+                self._apply_reload()
+                message = (
+                    f"✅ 全局模型已切换到：{match['provider_name']} · {match['model']}"
+                )
             else:
-                profile = store.get(active_id)
-                if profile is None:
-                    yield event.plain_result("线路不存在，请发送 /画服务商 查看线路。")
-                    return
-                try:
-                    store.update(active_id, replace(profile, model=model))
-                except ProfileStoreError as exc:
-                    yield event.plain_result(f"❌ {exc.message}")
-                    return
-            self._apply_reload()
-            active = self.settings.primary
-            message = (
-                f"✅ 已切换模型：{active.kind} · {active.resolved_model()} "
-                f"（线路：{active_id}）"
-            )
-            if warning:
-                message += f"\n⚠️ {warning}"
+                catalog.set_user_model(user_key, match["uid"])
+                message = (
+                    f"✅ 你的模型已切换到：{match['provider_name']} · {match['model']}"
+                )
             yield event.plain_result(message)
+        except CatalogError as exc:
+            yield event.plain_result(f"❌ {exc.message}")
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[imggen] 切换模型失败：{exc!r}")
             yield event.plain_result("❌ 切换模型失败，请查看日志。")
