@@ -447,11 +447,34 @@
     $("set-clear-key").disabled = !needsKey;
     if (!needsKey) {
       $("set-key-hint").textContent = "离线 mock 不需要 API Key。";
+    } else if (
+      state.settings && state.settings.provider &&
+      state.settings.provider !== $("set-provider").value
+    ) {
+      $("set-key-hint").textContent = "已更换服务商：请填写新的 API Key；留空会清空原 Key。";
     } else {
       $("set-key-hint").textContent = state.settings && state.settings.has_api_key
         ? "已保存密钥：" + state.settings.api_key_masked
         : "尚未保存密钥。";
     }
+  }
+
+  function handleProviderChange() {
+    var nextKind = $("set-provider").value;
+    var prev = providerMeta(state.currentProvider);
+    var next = providerMeta(nextKind);
+    var baseInput = $("set-base-url");
+    var base = baseInput.value.trim();
+    if (!base || (prev && base === (prev.default_base_url || ""))) {
+      baseInput.value = next ? next.default_base_url || "" : "";
+    }
+    var modelInput = $("set-model");
+    var model = modelInput.value.trim();
+    if (!model || (prev && model === (prev.default_model || ""))) {
+      modelInput.value = next ? next.default_model || "" : "";
+    }
+    state.currentProvider = nextKind;
+    updateProviderHints();
   }
 
   function updateBackupHints() {
@@ -508,6 +531,10 @@
     var profile = selectedProfile(state.settings || {});
     var hint = $("set-profile-hint");
     var deleteButton = $("btn-profile-delete");
+    if (deleteButton.dataset.armed) {
+      delete deleteButton.dataset.armed;
+      deleteButton.textContent = "删除";
+    }
     if (!profile) {
       hint.textContent = "";
       deleteButton.disabled = true;
@@ -528,6 +555,8 @@
     var providers = data.providers || [];
     fillSelect($("set-profile"), profileOptions(data), data.active_profile);
     fillSelect($("set-provider"), providers, data.provider);
+    state.currentProvider = data.provider;
+    $("set-profile-name").value = "";
     fillSelect($("set-backup-provider"), providers, data.backup_provider);
     fillSelect($("set-quality"), data.quality_options || [], data.quality);
     fillSelect($("set-response-format"), data.response_formats || [], data.openai_response_format);
@@ -572,9 +601,11 @@
 
   async function switchProfile() {
     var button = $("btn-profile-switch");
+    var select = $("set-profile");
     var profile = selectedProfile(state.settings || {});
     if (!profile) return;
     button.disabled = true;
+    select.disabled = true;
     button.textContent = "切换中…";
     hideSettingsError();
     try {
@@ -582,15 +613,22 @@
       await reloadSettingsForm();
       await loadState();
       toast(
-        "已切换线路：" + (data.profile_id || profile.id) + " · " +
+        "已切换线路：" + profile.name + " · " +
           (data.provider || "") + " · " + (data.model || ""),
         "ok"
       );
     } catch (err) {
       showSettingsError("切换线路失败：" + (err && err.message ? err.message : err));
+      try {
+        await reloadSettingsForm();
+      } catch (reloadErr) {
+        /* 保留原错误提示 */
+      }
     } finally {
       button.disabled = false;
+      select.disabled = false;
       button.textContent = "切换";
+      updateProfileHint();
     }
   }
 
@@ -624,9 +662,13 @@
   }
 
   async function saveAsProfile() {
-    var name = window.prompt("新线路名称（例如：OpenAI 官方 / 智谱 / 百炼）", "");
-    name = (name || "").trim();
-    if (!name) return;
+    var input = $("set-profile-name");
+    var name = input.value.trim();
+    if (!name) {
+      showSettingsError("请先填写「新线路名称」。");
+      input.focus();
+      return;
+    }
     var button = $("btn-profile-save-as");
     button.disabled = true;
     hideSettingsError();
@@ -649,8 +691,19 @@
   async function deleteProfile() {
     var profile = selectedProfile(state.settings || {});
     if (!profile || profile.builtin) return;
-    if (!window.confirm("确定删除线路「" + profile.name + "」？")) return;
     var button = $("btn-profile-delete");
+    if (button.dataset.armed !== profile.id) {
+      button.dataset.armed = profile.id;
+      button.textContent = "确认删除？";
+      setTimeout(function () {
+        if (button.dataset.armed === profile.id) {
+          delete button.dataset.armed;
+          button.textContent = "删除";
+        }
+      }, 4000);
+      return;
+    }
+    delete button.dataset.armed;
     button.disabled = true;
     hideSettingsError();
     try {
@@ -662,6 +715,8 @@
       showSettingsError("删除线路失败：" + (err && err.message ? err.message : err));
     } finally {
       button.disabled = false;
+      button.textContent = "删除";
+      updateProfileHint();
     }
   }
 
@@ -823,8 +878,11 @@
       setReferenceFile(this.files && this.files[0]);
     });
     $("btn-reference-clear").addEventListener("click", clearReference);
-    $("set-provider").addEventListener("change", updateProviderHints);
-    $("set-profile").addEventListener("change", updateProfileHint);
+    $("set-provider").addEventListener("change", handleProviderChange);
+    $("set-profile").addEventListener("change", function () {
+      updateProfileHint();
+      switchProfile();
+    });
     $("btn-profile-switch").addEventListener("click", switchProfile);
     $("btn-profile-save-as").addEventListener("click", saveAsProfile);
     $("btn-profile-delete").addEventListener("click", deleteProfile);

@@ -121,11 +121,12 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
     from core.styles import Style, StyleBook  # type: ignore
 
 PLUGIN_NAME = "astrbot_plugin_imggen"
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "1.4.1"
 COMMAND_NAMES = ("画", "绘画", "画图", "生图", "draw", "imagine", "绘制")
 STYLE_COMMAND_NAMES = ("画风", "风格", "画风列表")
 STATUS_COMMAND_NAMES = ("画状态", "生图状态", "绘图状态")
 PROVIDER_COMMAND_NAMES = ("画服务商", "生图服务商", "画线路", "切换服务商")
+MODEL_COMMAND_NAMES = ("画模型", "生图模型", "切换模型", "画模型列表")
 
 # 页面下载/缩略图只允许访问形如 2026-11-18/img_xxx.png 的文件
 _SAFE_IMAGE_NAME = re.compile(
@@ -146,7 +147,7 @@ USAGE = (
     "/画 赛博朋克 雨夜街景 --比例 16:9 --n 2\n"
     "/画风 看全部风格 · /画状态 看配额 · /画清理 清理旧图\n"
     "/画任务 看后台任务 · /画取消 <编号|全部> 取消任务\n"
-    "/画服务商 查看线路 · /画服务商 <名称> 切换线路（管理员）"
+    "/画服务商 查看线路 · /画服务商 <名称> 切换线路 · /画模型 <模型> 切换模型（管理员）"
 )
 
 # ---------- 工作台「设置」可编辑项 ----------
@@ -1492,6 +1493,21 @@ class ImageGenPlugin(Star):
         self._breaker.reset()
         self._ensure()
 
+    async def _save_config_file(self) -> tuple[bool, str]:
+        """写回 AstrBot 插件配置；返回 (是否持久化, 警告文案)。"""
+        saver = getattr(self.config, "save_config", None)
+        if not callable(saver):
+            return False, "当前 AstrBot 不支持写回配置，重启后可能恢复原值"
+        try:
+            if asyncio.iscoroutinefunction(saver):
+                await saver()
+            else:
+                await asyncio.to_thread(saver)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[imggen] 配置文件保存失败：{exc!r}")
+            return False, "设置已生效，但写回配置文件失败，重启后可能丢失"
+        return True, ""
+
     # ---------- 接口实现 ----------
 
     async def api_state(self):
@@ -1708,11 +1724,13 @@ class ImageGenPlugin(Star):
             if len(api_key) > 500:
                 return self._web_err("API Key 过长，请检查是否粘贴了多余内容")
             clear_key = as_bool(payload.get("clear_api_key", False), False)
-            existing_key = (
-                base_primary.api_key
-                if target_id == DEFAULT_PROFILE_ID
-                else (target_profile.api_key if target_profile is not None else "")
+            existing_source = (
+                base_primary if target_id == DEFAULT_PROFILE_ID else target_profile
             )
+            same_provider = (
+                existing_source is not None and existing_source.kind == provider
+            )
+            existing_key = existing_source.api_key if same_provider else ""
             effective_key = api_key or ("" if clear_key else existing_key)
 
             quality = as_str(
@@ -1803,7 +1821,7 @@ class ImageGenPlugin(Star):
                     )
                     if api_key:
                         updates["api_key"] = api_key
-                    elif clear_key:
+                    elif clear_key or base_primary.kind != provider:
                         updates["api_key"] = ""
                 else:
                     store.update(target_id, profile)
@@ -2280,6 +2298,63 @@ class ImageGenPlugin(Star):
             logger.error(f"[imggen] 切换服务商线路失败：{exc!r}")
             yield event.plain_result("❌ 切换线路失败，请查看日志。")
 
+    @filter.command("画模型", alias={"生图模型", "切换模型", "画模型列表"})
+    async def models_cmd(self, event: AstrMessageEvent):
+        """查看或切换当前线路的模型：/画模型 [模型名]。"""
+        try:
+            self._ensure()
+            settings = self.settings
+            store = self._profile_store()
+            kind = settings.primary.kind
+            current = settings.primary.resolved_model()
+            raw = strip_command(self._message_text(event), MODEL_COMMAND_NAMES).strip()
+
+            if not raw or raw.lower() in ("列表", "list", "ls"):
+                candidates = list(_PROVIDER_MODELS.get(kind, ()))
+                if current and current not in candidates:
+                    candidates.insert(0, current)
+                lines = [f"【绘影生图 · 模型】当前线路：{kind} · {current}"]
+                for model in candidates:
+                    lines.append(("● " if model == current else "○ ") + model)
+                lines.append("切换：/画模型 <模型名>（管理员）")
+                yield event.plain_result("\n".join(lines))
+                return
+
+            if not self._is_admin(event):
+                yield event.plain_result("🔒 仅管理员可切换全局生图模型。")
+                return
+            model = raw[:200]
+            if model == current:
+                yield event.plain_result(f"当前已经是模型「{model}」。")
+                return
+            warning = ""
+            active_id = store.active_id
+            if active_id == DEFAULT_PROFILE_ID:
+                self.config["model"] = model
+                _persisted, warning = await self._save_config_file()
+            else:
+                profile = store.get(active_id)
+                if profile is None:
+                    yield event.plain_result("线路不存在，请发送 /画服务商 查看线路。")
+                    return
+                try:
+                    store.update(active_id, replace(profile, model=model))
+                except ProfileStoreError as exc:
+                    yield event.plain_result(f"❌ {exc.message}")
+                    return
+            self._apply_reload()
+            active = self.settings.primary
+            message = (
+                f"✅ 已切换模型：{active.kind} · {active.resolved_model()} "
+                f"（线路：{active_id}）"
+            )
+            if warning:
+                message += f"\n⚠️ {warning}"
+            yield event.plain_result(message)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[imggen] 切换模型失败：{exc!r}")
+            yield event.plain_result("❌ 切换模型失败，请查看日志。")
+
     @filter.command("画任务", alias={"生图任务", "绘图任务"})
     async def tasks_cmd(self, event: AstrMessageEvent):
         """查看自己的 AI 生图后台任务。"""
@@ -2437,6 +2512,7 @@ class ImageGenPlugin(Star):
                 *STYLE_COMMAND_NAMES,
                 *STATUS_COMMAND_NAMES,
                 *PROVIDER_COMMAND_NAMES,
+                *MODEL_COMMAND_NAMES,
             )
         }:
             return

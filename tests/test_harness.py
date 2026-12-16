@@ -769,6 +769,16 @@ async def main():
     await drive(plugin.providers_cmd, event)
     check(any("仅管理员" in text for text in event.texts), "非管理员不能切换线路")
 
+    event = AstrMessageEvent("画模型", admin=True)
+    await drive(plugin.models_cmd, event)
+    check(any("route-model" in text for text in event.texts), "模型命令列出当前模型")
+    event = AstrMessageEvent("画模型 dall-e-3", admin=True)
+    await drive(plugin.models_cmd, event)
+    check(plugin.settings.primary.model == "dall-e-3", "聊天命令切换自定义线路模型")
+    event = AstrMessageEvent("画模型 gpt-image-1", admin=False)
+    await drive(plugin.models_cmd, event)
+    check(any("仅管理员" in text for text in event.texts), "非管理员不能切换模型")
+
     async def delete_custom():
         return {"profile_id": profile_id}
 
@@ -779,6 +789,32 @@ async def main():
     check(
         len(remaining["profiles"]) == 1 and remaining["active_profile"] == "default",
         "删除后回到默认线路",
+    )
+
+    event = AstrMessageEvent("画模型 gpt-image-1", admin=True)
+    await drive(plugin.models_cmd, event)
+    check(
+        plugin.config["model"] == "gpt-image-1"
+        and plugin.settings.primary.model == "gpt-image-1",
+        "聊天命令切换默认线路模型并写回配置",
+    )
+
+    plugin.config["api_key"] = "sk-old-key"
+    plugin.settings = MOD.RuntimeSettings.from_mapping(plugin.config)
+
+    async def save_cross_provider():
+        return settings_payload(
+            profile_id="default",
+            provider="gemini",
+            model="gemini-2.5-flash-image",
+            api_key="",
+        )
+
+    plugin._json_body = save_cross_provider
+    await plugin.api_save_settings()
+    check(
+        plugin.config["api_key"] == "" and plugin.config["provider"] == "gemini",
+        "更换 provider 时不会继承旧 API Key",
     )
 
     print("== 生命周期 ==")
