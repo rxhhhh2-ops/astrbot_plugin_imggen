@@ -197,6 +197,8 @@ class RuntimeSettings:
     show_progress: bool = True
     show_caption: bool = True
     show_prompt: bool = False
+    prompt_enhance: bool = False
+    prompt_enhance_timeout: float = 20.0
 
     keep_days: int = 7
     max_files: int = 2000
@@ -290,6 +292,10 @@ class RuntimeSettings:
             show_progress=as_bool(_get(config, "show_progress", True), True),
             show_caption=as_bool(_get(config, "show_caption", True), True),
             show_prompt=as_bool(_get(config, "show_prompt", False), False),
+            prompt_enhance=as_bool(_get(config, "prompt_enhance", False), False),
+            prompt_enhance_timeout=as_float(
+                _get(config, "prompt_enhance_timeout", 20), 20.0, 3.0, 120.0
+            ),
             keep_days=as_int(_get(config, "keep_days", 7), 7, 0, 3650),
             max_files=as_int(_get(config, "max_files", 2000), 2000, 10, 200000),
             tool_enabled=as_bool(_get(config, "tool_enabled", True), True),

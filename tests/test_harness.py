@@ -139,6 +139,13 @@ async def main():
     check(Path(paths[0]).exists(), "图片文件已落盘")
     check(Path(paths[0]).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", "落盘文件是合法 PNG")
     check(any("绘制完成" in text for text in chain_texts(event)), "回复带完成说明")
+    history_items = await asyncio.to_thread(plugin._list_recent_images, 5)
+    check(
+        bool(history_items)
+        and history_items[0]["has_meta"]
+        and history_items[0]["prompt"] == "一只戴墨镜的橘猫",
+        "历史记录保存生成参数",
+    )
 
     print("== 指定风格 ==")
     event = AstrMessageEvent("画 国风水墨 山间小筑")
@@ -477,8 +484,22 @@ async def main():
         "回复标注图生图完成",
     )
 
+    class FakeReply:
+        def __init__(self, chain):
+            self.chain = chain
+
+    quote_event = AstrMessageEvent(
+        "画 改成水彩", message=[FakeReply([FakeImage.fromBytes(REF_PNG)])]
+    )
+    await drive(ref_plugin.draw_cmd, quote_event)
+    check(len(chain_paths(quote_event)) == 1, "引用图片后可改图")
+    check(
+        any("图生图完成" in text for text in chain_texts(quote_event)),
+        "引用图片改图标注图生图完成",
+    )
+
     print("== 插件页面接口 ==")
-    check(len(plugin.context.web_apis) == 11, "启动时注册了 11 个界面接口")
+    check(len(plugin.context.web_apis) == 15, "启动时注册了 15 个界面接口")
     check(
         any(
             item["route"] == "/astrbot_plugin_imggen/state"
@@ -816,6 +837,131 @@ async def main():
         plugin.config["api_key"] == "" and plugin.config["provider"] == "gemini",
         "更换 provider 时不会继承旧 API Key",
     )
+
+    print("== 风格管理 ==")
+    style_res = await plugin.api_style_list()
+    check(style_res.get("status") == "ok", "风格列表接口返回 ok")
+    base_rows = style_res["data"]["styles"]
+    check(
+        any(row["id"] == "anime" and row["builtin"] for row in base_rows),
+        "风格列表包含内置风格",
+    )
+
+    async def save_custom_style():
+        return {
+            "id": "my_style",
+            "name": "我的风格",
+            "category": "自定义",
+            "summary": "测试风格",
+            "prefix": "手绘插画",
+            "suffix": "柔和配色",
+            "negative": "模糊",
+            "ratio": "4:3",
+            "aliases": "我的风,自定",
+        }
+
+    plugin._json_body = save_custom_style
+    saved_style = await plugin.api_save_style()
+    check(saved_style.get("status") == "ok", "新建自定义风格成功")
+    check(
+        any(
+            row["id"] == "my_style" and not row["builtin"]
+            for row in saved_style["data"]["styles"]
+        ),
+        "自定义风格出现在列表",
+    )
+    state_styles = (await plugin.api_state())["data"]["styles"]
+    check(any(item["id"] == "my_style" for item in state_styles), "新风格立即用于生成")
+
+    async def override_style():
+        return {
+            "id": "anime",
+            "name": "二次元改",
+            "category": "动漫",
+            "summary": "覆盖测试",
+            "prefix": "覆盖前缀",
+            "suffix": "",
+            "negative": "",
+            "ratio": "1:1",
+            "aliases": "二次元",
+        }
+
+    plugin._json_body = override_style
+    overridden = await plugin.api_save_style()
+    check(
+        any(
+            row["id"] == "anime" and row["overridden"] and row["name"] == "二次元改"
+            for row in overridden["data"]["styles"]
+        ),
+        "可覆盖内置风格",
+    )
+
+    async def toggle_style():
+        return {"id": "my_style", "enabled": False}
+
+    plugin._json_body = toggle_style
+    toggled = await plugin.api_toggle_style()
+    check(
+        any(
+            row["id"] == "my_style" and not row["enabled"]
+            for row in toggled["data"]["styles"]
+        ),
+        "可停用自定义风格",
+    )
+
+    async def delete_custom_style():
+        return {"id": "my_style"}
+
+    plugin._json_body = delete_custom_style
+    deleted_style = await plugin.api_delete_style()
+    check(
+        all(row["id"] != "my_style" for row in deleted_style["data"]["styles"]),
+        "可删除自定义风格",
+    )
+
+    async def restore_builtin_style():
+        return {"id": "anime"}
+
+    plugin._json_body = restore_builtin_style
+    restored = await plugin.api_delete_style()
+    check(
+        any(
+            row["id"] == "anime" and not row["overridden"]
+            for row in restored["data"]["styles"]
+        ),
+        "可恢复内置风格默认值",
+    )
+
+    print("== 提示词增强 ==")
+
+    class FakeLLM:
+        async def text_chat(self, prompt="", system_prompt="", **kwargs):
+            return type(
+                "Resp",
+                (),
+                {"completion_text": "a cute cat, cinematic lighting"},
+            )()
+
+    enhance_plugin = make_plugin(prompt_enhance=True)
+    enhance_plugin._ensure()
+
+    async def fake_provider(umo=None):
+        return FakeLLM()
+
+    enhance_plugin.context.get_using_provider_async = fake_provider
+    enhanced = await enhance_plugin._enhance_prompt("一只猫", "test:Group:1")
+    check(enhanced == "a cute cat, cinematic lighting", "提示词增强返回 LLM 结果")
+
+    class BadLLM:
+        async def text_chat(self, prompt="", system_prompt="", **kwargs):
+            raise RuntimeError("llm down")
+
+    async def bad_provider(umo=None):
+        return BadLLM()
+
+    enhance_plugin.context.get_using_provider_async = bad_provider
+    fallback = await enhance_plugin._enhance_prompt("一只猫", "test:Group:1")
+    check(fallback == "一只猫", "提示词增强失败回退原描述")
 
     print("== 生命周期 ==")
     await plugin.terminate()

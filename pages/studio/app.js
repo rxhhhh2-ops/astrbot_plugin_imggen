@@ -3,7 +3,7 @@
 
   var bridge = window.AstrBotPluginView || window.AstrBotPluginPage || null;
   var $ = function (id) { return document.getElementById(id); };
-  var state = { data: null, settings: null, reference: null, busy: false, stylesById: {} };
+  var state = { data: null, settings: null, reference: null, busy: false, stylesById: {}, stylesAdmin: [], styleEditingId: "" };
   var thumbQueue = [];
   var thumbActive = 0;
   var MAX_REFERENCE_BYTES = 10 * 1024 * 1024;
@@ -228,6 +228,45 @@
       : "";
   }
 
+  function applyHistory(item) {
+    $("prompt").value = item.prompt || item.final_prompt || "";
+    $("prompt-count").textContent = String($("prompt").value.length);
+    var styleSelect = $("style");
+    if (item.style_id) {
+      var hasStyle = Array.prototype.some.call(
+        styleSelect.options,
+        function (option) { return option.value === item.style_id; }
+      );
+      if (hasStyle) styleSelect.value = item.style_id;
+    }
+    if (item.ratio) {
+      var ratioSelect = $("ratio");
+      var hasRatio = Array.prototype.some.call(
+        ratioSelect.options,
+        function (option) { return option.value === item.ratio; }
+      );
+      if (hasRatio) ratioSelect.value = item.ratio;
+    }
+    if (item.count) {
+      var countSelect = $("count");
+      var wanted = String(item.count);
+      var hasCount = Array.prototype.some.call(
+        countSelect.options,
+        function (option) { return option.value === wanted; }
+      );
+      if (hasCount) countSelect.value = wanted;
+    }
+    updateStyleHint();
+    clearReference();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    toast("已载入历史参数，可修改后重新生成", "ok");
+  }
+
+  function redrawHistory(item) {
+    applyHistory(item);
+    generate();
+  }
+
   function renderHistory(items) {
     var box = $("history");
     box.innerHTML = "";
@@ -237,18 +276,40 @@
       return;
     }
     items.forEach(function (item) {
-      var card = el("button", "history-card");
-      card.type = "button";
+      var card = el("div", "history-card");
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
       card.title = item.name;
       var holder = el("div", "thumb-loading", "加载中…");
       var meta = el("div", "history-meta");
       meta.appendChild(el("span", "", item.time || ""));
+      if (item.style) meta.appendChild(el("span", "", item.style));
       meta.appendChild(el("span", "", fmtBytes(item.size)));
       card.appendChild(holder);
       card.appendChild(meta);
       card.addEventListener("click", function () {
         downloadImage(item);
       });
+      if (item.has_meta && (item.prompt || item.final_prompt)) {
+        var actions = el("div", "history-actions");
+        var reuse = el("button", "btn ghost small", "改参数");
+        reuse.type = "button";
+        reuse.addEventListener("click", function (event) {
+          event.stopPropagation();
+          applyHistory(item);
+        });
+        if (!item.edited) {
+          var redraw = el("button", "btn primary small", "重绘");
+          redraw.type = "button";
+          redraw.addEventListener("click", function (event) {
+            event.stopPropagation();
+            redrawHistory(item);
+          });
+          actions.appendChild(redraw);
+        }
+        actions.appendChild(reuse);
+        card.appendChild(actions);
+      }
       box.appendChild(card);
       thumbQueue.push({ item: item, holder: holder });
     });
@@ -278,6 +339,221 @@
           pumpThumbs();
         }
       })(job);
+    }
+  }
+
+  // ---------- 风格管理 ----------
+
+  function styleRow(id) {
+    var rows = state.stylesAdmin || [];
+    for (var i = 0; i < rows.length; i += 1) {
+      if (rows[i].id === id) return rows[i];
+    }
+    return null;
+  }
+
+  function fillStylePicker(rows, selectedId) {
+    var select = $("style-pick");
+    select.innerHTML = "";
+    (rows || []).forEach(function (row) {
+      var tag = row.builtin ? "内置" : "自定义";
+      var stateText = row.enabled ? "" : "（已停用）";
+      var option = el("option", "", row.name + " · " + tag + stateText);
+      option.value = row.id;
+      select.appendChild(option);
+    });
+    if (selectedId && rows.some(function (row) { return row.id === selectedId; })) {
+      select.value = selectedId;
+    } else if (rows && rows.length) {
+      select.selectedIndex = 0;
+    }
+  }
+
+  function updateStylePreview() {
+    var prefix = $("style-prefix").value.trim();
+    var suffix = $("style-suffix").value.trim();
+    var negative = $("style-negative").value.trim();
+    var sample = "一只戴墨镜的橘猫";
+    var parts = [prefix, sample, suffix].filter(function (x) { return x; });
+    var text = parts.join("，");
+    if (negative) text += " ｜ 避免：" + negative;
+    $("style-preview").textContent = text || "填写前缀/补充词后可预览最终提示词。";
+  }
+
+  function fillStyleForm(row) {
+    var idInput = $("style-id");
+    var toggle = $("btn-style-toggle");
+    var del = $("btn-style-delete");
+    if (!row) {
+      state.styleEditingId = "";
+      idInput.disabled = false;
+      idInput.value = "";
+      $("style-name").value = "";
+      $("style-category").value = "自定义";
+      $("style-summary").value = "";
+      $("style-prefix").value = "";
+      $("style-suffix").value = "";
+      $("style-negative").value = "";
+      $("style-ratio").value = "";
+      $("style-aliases").value = "";
+      toggle.disabled = true;
+      toggle.textContent = "停用";
+      del.disabled = true;
+      del.textContent = "删除";
+      delete del.dataset.armed;
+      updateStylePreview();
+      return;
+    }
+    state.styleEditingId = row.id;
+    idInput.value = row.id;
+    idInput.disabled = true;
+    $("style-name").value = row.name || "";
+    $("style-category").value = row.category || "";
+    $("style-summary").value = row.summary || "";
+    $("style-prefix").value = row.prefix || "";
+    $("style-suffix").value = row.suffix || "";
+    $("style-negative").value = row.negative || "";
+    $("style-ratio").value = row.ratio || "";
+    $("style-aliases").value = (row.aliases || []).join("，");
+    toggle.disabled = false;
+    toggle.textContent = row.enabled ? "停用" : "启用";
+    delete del.dataset.armed;
+    if (row.builtin) {
+      del.textContent = "恢复默认";
+      del.disabled = !row.overridden;
+    } else {
+      del.textContent = "删除";
+      del.disabled = false;
+    }
+    updateStylePreview();
+  }
+
+  function hideStylesError() {
+    $("styles-error").className = "banner hidden";
+  }
+
+  function showStylesError(message) {
+    var box = $("styles-error");
+    box.textContent = message;
+    box.className = "banner";
+  }
+
+  async function openStyles() {
+    hideStylesError();
+    var modal = $("styles-modal");
+    modal.classList.remove("hidden");
+    modal.setAttribute("aria-hidden", "false");
+    $("btn-style-save").disabled = true;
+    try {
+      var data = await apiGet("style_list");
+      state.stylesAdmin = data.styles || [];
+      fillStylePicker(state.stylesAdmin, state.styleEditingId);
+      fillStyleForm(styleRow($("style-pick").value));
+      $("btn-style-save").disabled = false;
+    } catch (err) {
+      showStylesError("读取风格失败：" + (err && err.message ? err.message : err));
+    }
+  }
+
+  function closeStyles() {
+    var modal = $("styles-modal");
+    modal.classList.add("hidden");
+    modal.setAttribute("aria-hidden", "true");
+    hideStylesError();
+  }
+
+  async function saveStyle() {
+    var id = $("style-id").value.trim();
+    if (!id) {
+      showStylesError("请填写风格 ID");
+      $("style-id").focus();
+      return;
+    }
+    if (!$("style-name").value.trim()) {
+      showStylesError("请填写风格名称");
+      $("style-name").focus();
+      return;
+    }
+    var button = $("btn-style-save");
+    button.disabled = true;
+    hideStylesError();
+    try {
+      var data = await apiPost("save_style", {
+        id: id,
+        name: $("style-name").value.trim(),
+        category: $("style-category").value.trim(),
+        summary: $("style-summary").value.trim(),
+        prefix: $("style-prefix").value.trim(),
+        suffix: $("style-suffix").value.trim(),
+        negative: $("style-negative").value.trim(),
+        ratio: $("style-ratio").value.trim(),
+        aliases: $("style-aliases").value.trim()
+      });
+      state.stylesAdmin = data.styles || [];
+      fillStylePicker(state.stylesAdmin, id);
+      fillStyleForm(styleRow(id));
+      await loadState();
+      toast("风格已保存：" + $("style-name").value.trim(), "ok");
+    } catch (err) {
+      showStylesError("保存风格失败：" + (err && err.message ? err.message : err));
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function toggleStyle() {
+    var row = styleRow($("style-pick").value);
+    if (!row) return;
+    var button = $("btn-style-toggle");
+    button.disabled = true;
+    hideStylesError();
+    try {
+      var data = await apiPost("toggle_style", {
+        id: row.id,
+        enabled: !row.enabled
+      });
+      state.stylesAdmin = data.styles || [];
+      fillStylePicker(state.stylesAdmin, row.id);
+      fillStyleForm(styleRow(row.id));
+      await loadState();
+      toast((row.enabled ? "已停用：" : "已启用：") + row.name, "ok");
+    } catch (err) {
+      showStylesError("切换风格状态失败：" + (err && err.message ? err.message : err));
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function deleteStyle() {
+    var row = styleRow($("style-pick").value);
+    if (!row) return;
+    var button = $("btn-style-delete");
+    if (button.dataset.armed !== row.id) {
+      button.dataset.armed = row.id;
+      button.textContent = row.builtin ? "确认恢复？" : "确认删除？";
+      setTimeout(function () {
+        if (button.dataset.armed === row.id) {
+          delete button.dataset.armed;
+          button.textContent = row.builtin ? "恢复默认" : "删除";
+        }
+      }, 4000);
+      return;
+    }
+    delete button.dataset.armed;
+    button.disabled = true;
+    hideStylesError();
+    try {
+      var data = await apiPost("delete_style", { id: row.id });
+      state.stylesAdmin = data.styles || [];
+      var nextId = row.builtin ? row.id : (state.stylesAdmin[0] || {}).id;
+      fillStylePicker(state.stylesAdmin, nextId);
+      fillStyleForm(styleRow($("style-pick").value));
+      await loadState();
+      toast(data.action || "已删除", "ok");
+    } catch (err) {
+      showStylesError("删除风格失败：" + (err && err.message ? err.message : err));
+    } finally {
+      button.disabled = false;
     }
   }
 
@@ -579,6 +855,7 @@
     $("set-clear-key").checked = false;
 
     $("set-backup-enabled").checked = Boolean(data.backup_enabled);
+    $("set-prompt-enhance").checked = Boolean(data.prompt_enhance);
     $("set-backup-model").value = data.backup_model || "";
     $("set-backup-base-url").value = data.backup_base_url || "";
     $("set-backup-api-key").value = "";
@@ -651,7 +928,8 @@
       clear_backup_api_key: $("set-clear-backup-key").checked,
       default_style: $("set-default-style").value,
       default_ratio: $("set-default-ratio").value,
-      default_images: Number($("set-default-images").value || 1)
+      default_images: Number($("set-default-images").value || 1),
+      prompt_enhance: $("set-prompt-enhance").checked
     };
     if (extra) {
       Object.keys(extra).forEach(function (key) {
@@ -870,6 +1148,23 @@
     $("btn-settings-close").addEventListener("click", closeSettings);
     $("btn-settings-cancel").addEventListener("click", closeSettings);
     $("btn-settings-save").addEventListener("click", saveSettings);
+    $("btn-styles").addEventListener("click", openStyles);
+    $("btn-styles-close").addEventListener("click", closeStyles);
+    $("btn-styles-cancel").addEventListener("click", closeStyles);
+    $("btn-style-save").addEventListener("click", saveStyle);
+    $("style-pick").addEventListener("change", function () {
+      fillStyleForm(styleRow($("style-pick").value));
+    });
+    $("btn-style-new").addEventListener("click", function () {
+      fillStyleForm(null);
+      $("style-pick").value = "";
+      $("style-id").focus();
+    });
+    $("btn-style-toggle").addEventListener("click", toggleStyle);
+    $("btn-style-delete").addEventListener("click", deleteStyle);
+    ["style-prefix", "style-suffix", "style-negative"].forEach(function (id) {
+      $(id).addEventListener("input", updateStylePreview);
+    });
     $("btn-reload").addEventListener("click", reloadConfig);
     $("btn-cleanup").addEventListener("click", cleanup);
     $("btn-history").addEventListener("click", loadHistory);
@@ -891,9 +1186,13 @@
     $("settings-modal").addEventListener("click", function (event) {
       if (event.target === $("settings-modal")) closeSettings();
     });
+    $("styles-modal").addEventListener("click", function (event) {
+      if (event.target === $("styles-modal")) closeStyles();
+    });
     document.addEventListener("keydown", function (event) {
-      if (event.key === "Escape" && !$("settings-modal").classList.contains("hidden")) {
-        closeSettings();
+      if (event.key === "Escape") {
+        if (!$("styles-modal").classList.contains("hidden")) closeStyles();
+        else if (!$("settings-modal").classList.contains("hidden")) closeSettings();
       }
     });
     $("prompt").addEventListener("input", function () {

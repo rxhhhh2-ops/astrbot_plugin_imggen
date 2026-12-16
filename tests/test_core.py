@@ -180,14 +180,20 @@ def test_store():
     stats = store.stats()
     check(stats["count"] == 1 and stats["bytes"] > 0, "统计数量与体积")
 
+    store.write_meta(path, {"prompt": "一只猫", "style_id": "anime", "ratio": "1:1"})
+    check(store.read_meta(path).get("prompt") == "一只猫", "图片元数据可读写")
+    check(store.stats()["count"] == 1, "元数据不计入图片数量")
+
     # 超期清理
     root2 = tempfile.mkdtemp(prefix="imggen_store_age_")
     store2 = ImageStore(root2, keep_days=1, max_files=100)
     old = store2.save(png)
+    store2.write_meta(old, {"prompt": "旧图"})
     old_time = time.time() - 3 * 86400
     os.utime(old, (old_time, old_time))
     info = store2.cleanup()
     check(info["deleted"] == 1 and not old.exists(), "超期文件被清理")
+    check(not store2.meta_path(old).exists(), "清理图片时同步删除元数据")
 
     # 超量清理
     root3 = tempfile.mkdtemp(prefix="imggen_store_count_")

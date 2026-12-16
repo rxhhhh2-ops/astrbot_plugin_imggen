@@ -19,6 +19,7 @@
       </div>
       <div id="pills" class="pills" aria-live="polite"></div>
       <div class="topbar-actions">
+        <button id="btn-styles" class="btn ghost" type="button">风格管理</button>
         <button id="btn-settings" class="btn ghost" type="button">设置</button>
         <button id="btn-reload" class="btn ghost" type="button">重载配置</button>
         <button id="btn-cleanup" class="btn ghost danger" type="button">清理旧图</button>
@@ -228,11 +229,93 @@
             <select id="set-default-images"></select>
           </label>
         </div>
+        <label class="check">
+          <input id="set-prompt-enhance" type="checkbox" />
+          <span>启用提示词增强（调用当前对话大模型扩写/翻译描述）</span>
+        </label>
+        <p class="field-hint">只影响文生图；图生图不增强。大模型不可用或超时会自动用原描述继续生成。</p>
         <p class="field-hint">API Key 只写不读，页面只显示掩码。冷却、额度、触发词等更多参数仍可在插件配置页调整。</p>
       </div>
       <footer class="modal-foot">
         <button id="btn-settings-cancel" class="btn ghost" type="button">取消</button>
         <button id="btn-settings-save" class="btn primary" type="button">保存设置</button>
+      </footer>
+    </div>
+  </div>
+
+  <div id="styles-modal" class="modal hidden" role="dialog" aria-modal="true"
+    aria-labelledby="styles-title" aria-hidden="true">
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <h2 id="styles-title">风格管理</h2>
+          <p class="muted">新建、编辑或停用风格，保存后立即生效。</p>
+        </div>
+        <button id="btn-styles-close" class="btn ghost small" type="button">关闭</button>
+      </header>
+      <div class="modal-body">
+        <div id="styles-error" class="banner hidden" role="alert"></div>
+
+        <div class="row profile-row">
+          <label class="field grow">
+            <span class="field-label">选择风格</span>
+            <select id="style-pick"></select>
+          </label>
+          <button id="btn-style-new" class="btn ghost" type="button">新建</button>
+          <button id="btn-style-toggle" class="btn ghost" type="button">停用</button>
+          <button id="btn-style-delete" class="btn danger ghost" type="button">恢复默认/删除</button>
+        </div>
+
+        <div class="row">
+          <label class="field">
+            <span class="field-label">ID</span>
+            <input id="style-id" type="text" maxlength="32" autocomplete="off"
+              placeholder="如 my_style（小写字母/数字/_-）" />
+          </label>
+          <label class="field grow">
+            <span class="field-label">名称</span>
+            <input id="style-name" type="text" maxlength="80" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span class="field-label">分类</span>
+            <input id="style-category" type="text" maxlength="40" autocomplete="off" />
+          </label>
+        </div>
+        <label class="field">
+          <span class="field-label">简介</span>
+          <input id="style-summary" type="text" maxlength="120" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span class="field-label">风格前缀</span>
+          <textarea id="style-prefix" rows="3" maxlength="600"></textarea>
+        </label>
+        <div class="row">
+          <label class="field grow">
+            <span class="field-label">补充词</span>
+            <input id="style-suffix" type="text" maxlength="300" autocomplete="off" />
+          </label>
+          <label class="field grow">
+            <span class="field-label">负面词</span>
+            <input id="style-negative" type="text" maxlength="300" autocomplete="off" />
+          </label>
+        </div>
+        <div class="row">
+          <label class="field">
+            <span class="field-label">默认比例</span>
+            <input id="style-ratio" type="text" maxlength="20" autocomplete="off"
+              placeholder="留空跟随全局" />
+          </label>
+          <label class="field grow">
+            <span class="field-label">别名（逗号分隔）</span>
+            <input id="style-aliases" type="text" maxlength="300" autocomplete="off" />
+          </label>
+        </div>
+        <p id="style-preview" class="field-hint"></p>
+        <p class="field-hint">内置风格修改会保存为覆盖；点「恢复默认」可还原。停用后不在 /画风、风格选择和关键词识别中出现。</p>
+      </div>
+      <footer class="modal-foot">
+        <button id="btn-styles-cancel" class="btn ghost" type="button">关闭</button>
+        <button id="btn-style-save" class="btn primary" type="button">保存风格</button>
       </footer>
     </div>
   </div>

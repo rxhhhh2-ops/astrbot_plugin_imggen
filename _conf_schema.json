@@ -234,6 +234,18 @@
     "description": "在回复中展示最终提示词",
     "default": false
   },
+  "prompt_enhance": {
+    "type": "bool",
+    "description": "启用提示词增强（调用当前对话大模型扩写/翻译画面描述）",
+    "default": false,
+    "hint": "开启后，文生图前会把描述交给 AstrBot 当前 LLM 扩写成更具体的生图提示词；失败会自动回退原描述。图生图不增强。"
+  },
+  "prompt_enhance_timeout": {
+    "type": "int",
+    "description": "提示词增强超时（秒）",
+    "default": 20,
+    "hint": "超过该时间未返回就使用原描述继续生图。"
+  },
   "keep_days": {
     "type": "int",
     "description": "图片保留天数",

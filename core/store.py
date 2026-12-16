@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 import uuid
@@ -62,13 +63,59 @@ class ImageStore:
         os.replace(tmp, path)
         return path.resolve()
 
+    # ---------- 元数据 ----------
+
+    @staticmethod
+    def _is_image(path: Path) -> bool:
+        return path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+    @staticmethod
+    def meta_path(path: Path) -> Path:
+        return Path(str(path) + ".json")
+
+    def write_meta(self, path: Path, meta: dict) -> None:
+        """把生成参数写到图片旁边的 .json 文件；失败不影响出图。"""
+        if not meta:
+            return
+        target = self.meta_path(path)
+        tmp = target.with_name(target.name + ".tmp")
+        try:
+            tmp.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            os.replace(tmp, target)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    def read_meta(self, path: Path) -> dict:
+        target = self.meta_path(path)
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _unlink_image(path: Path) -> None:
+        try:
+            path.unlink()
+        except OSError:
+            return
+        try:
+            ImageStore.meta_path(path).unlink()
+        except OSError:
+            pass
+
     # ---------- 清理 ----------
 
     def _iter_files(self):
         if not self.root.exists():
             return
         for path in self.root.rglob("*"):
-            if not path.is_file() or path.suffix == ".part":
+            if not path.is_file() or not self._is_image(path):
                 continue
             yield path
 
@@ -86,7 +133,7 @@ class ImageStore:
                 continue
             if cutoff is not None and stat.st_mtime < cutoff:
                 try:
-                    path.unlink()
+                    self._unlink_image(path)
                     deleted += 1
                     continue
                 except OSError:
@@ -99,11 +146,23 @@ class ImageStore:
             overflow = len(records) - self.max_files
             for _mtime, path, _size in records[:overflow]:
                 try:
-                    path.unlink()
+                    self._unlink_image(path)
                     deleted += 1
                 except OSError:
                     errors += 1
             records = records[overflow:]
+
+        # 清理没有对应图片的孤儿元数据
+        try:
+            for side in self.root.rglob("*.json"):
+                image = Path(str(side)[: -len(".json")])
+                if not image.exists():
+                    try:
+                        side.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
         # 顺手清掉空目录（只动一天前的，避免与正在写入的目录竞争）
         try:

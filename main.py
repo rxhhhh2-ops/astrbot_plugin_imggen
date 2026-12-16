@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import re
 import secrets
@@ -80,7 +81,7 @@ try:  # 作为包加载（正常安装方式）
     )
     from .core.sizes import RATIOS, parse_ratio
     from .core.store import ImageStore
-    from .core.styles import Style, StyleBook
+    from .core.styles import BUILTIN_STYLES, Style, StyleBook
 except ImportError:  # 作为顶层模块加载（测试/独立运行）
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from core.breaker import ProviderBreaker  # type: ignore
@@ -118,10 +119,10 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
     )
     from core.sizes import RATIOS, parse_ratio  # type: ignore
     from core.store import ImageStore  # type: ignore
-    from core.styles import Style, StyleBook  # type: ignore
+    from core.styles import BUILTIN_STYLES, Style, StyleBook  # type: ignore
 
 PLUGIN_NAME = "astrbot_plugin_imggen"
-PLUGIN_VERSION = "1.4.1"
+PLUGIN_VERSION = "1.5.0"
 COMMAND_NAMES = ("画", "绘画", "画图", "生图", "draw", "imagine", "绘制")
 STYLE_COMMAND_NAMES = ("画风", "风格", "画风列表")
 STATUS_COMMAND_NAMES = ("画状态", "生图状态", "绘图状态")
@@ -443,6 +444,137 @@ class ImageGenPlugin(Star):
         assert self._styles is not None
         return self._styles
 
+    # ---------- 自定义风格管理 ----------
+
+    def _styles_raw_path(self) -> Path:
+        return self._data_dir() / "styles.json"
+
+    def _load_styles_raw(self) -> dict:
+        path = self._styles_raw_path()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raw = {}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[imggen] 读取 styles.json 失败：{exc!r}")
+            raw = {}
+        data = raw if isinstance(raw, dict) else {}
+        styles = data.get("styles")
+        if not isinstance(styles, dict):
+            styles = {
+                k: v
+                for k, v in data.items()
+                if k not in ("styles", "override", "disable") and isinstance(v, dict)
+            }
+        override = data.get("override")
+        if not isinstance(override, dict):
+            override = {}
+        disable = data.get("disable")
+        if not isinstance(disable, list):
+            disable = []
+        return {
+            "styles": {str(k): v for k, v in styles.items() if isinstance(v, dict)},
+            "override": {str(k): v for k, v in override.items() if isinstance(v, dict)},
+            "disable": [str(x) for x in disable if isinstance(x, str)],
+        }
+
+    def _save_styles_raw(self, data: dict) -> None:
+        path = self._styles_raw_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _style_to_dict(style: Style) -> dict:
+        return {
+            "id": style.id,
+            "name": style.name,
+            "category": style.category,
+            "summary": style.summary,
+            "prefix": style.prefix,
+            "suffix": style.suffix,
+            "negative": style.negative,
+            "ratio": style.ratio,
+            "aliases": list(style.aliases),
+        }
+
+    def _style_admin_rows(self) -> list[dict]:
+        self._ensure()
+        raw = self._load_styles_raw()
+        disable = set(raw["disable"])
+        effective = self._styles.styles if self._styles else {}
+        rows: list[dict] = []
+        for base in BUILTIN_STYLES:
+            style = effective.get(base.id) or base
+            if style is base:
+                patch = raw["override"].get(base.id)
+                if isinstance(patch, dict):
+                    allowed = {
+                        k: v
+                        for k, v in patch.items()
+                        if k in Style.__dataclass_fields__
+                    }
+                    try:
+                        style = replace(base, **allowed)
+                    except Exception:  # noqa: BLE001
+                        style = base
+            row = self._style_to_dict(style)
+            row.update(
+                {
+                    "builtin": True,
+                    "enabled": base.id not in disable,
+                    "overridden": base.id in raw["override"],
+                }
+            )
+            rows.append(row)
+        for style_id, item in raw["styles"].items():
+            if any(row["id"] == style_id for row in rows):
+                continue
+            style = effective.get(style_id) or StyleBook._build_style(style_id, item)
+            if style is None:
+                continue
+            row = self._style_to_dict(style)
+            row.update(
+                {
+                    "builtin": False,
+                    "enabled": style_id not in disable,
+                    "overridden": False,
+                }
+            )
+            rows.append(row)
+        return rows
+
+    def _parse_style_payload(self, payload: dict) -> tuple[str, dict]:
+        style_id = as_str(payload.get("id")).strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_\-]{0,31}", style_id):
+            raise ValueError(
+                "风格 id 只能用小写字母、数字、下划线和连字符（最长 32 位）"
+            )
+        name = as_str(payload.get("name"))[:80]
+        if not name:
+            raise ValueError("风格名称不能为空")
+        aliases_raw = payload.get("aliases")
+        if isinstance(aliases_raw, (list, tuple)):
+            aliases = [as_str(x) for x in aliases_raw if as_str(x)]
+        else:
+            aliases = [
+                x.strip()
+                for x in re.split(r"[,，]", str(aliases_raw or ""))
+                if x.strip()
+            ]
+        fields = {
+            "name": name,
+            "category": as_str(payload.get("category"))[:40] or "自定义",
+            "summary": as_str(payload.get("summary"))[:120] or "用户自定义风格",
+            "prefix": as_str(payload.get("prefix"))[:600],
+            "suffix": as_str(payload.get("suffix"))[:300],
+            "negative": as_str(payload.get("negative"))[:300],
+            "ratio": as_str(payload.get("ratio"))[:20],
+            "aliases": aliases[:20],
+        }
+        return style_id, fields
+
     def _parse_request(self, text: str) -> RequestSpec:
         book = self._stylebook()
         settings = self.settings
@@ -627,10 +759,22 @@ class ImageGenPlugin(Star):
             ) from None
         return self._make_reference(data)
 
+    @staticmethod
+    def _image_component_value(comp) -> str:
+        if comp is None:
+            return ""
+        if not isinstance(comp, Image) and comp.__class__.__name__ != "Image":
+            return ""
+        for attr in ("path", "file", "url"):
+            value = getattr(comp, attr, "") or ""
+            if value:
+                return str(value)
+        return ""
+
     async def _extract_reference_image(
         self, event: AstrMessageEvent
     ) -> ReferenceImage | None:
-        """从消息组件里取第一张图片作为图生图参考。"""
+        """取当前消息的第一张图片；没有则取被引用/回复消息里的图片。"""
         try:
             message = getattr(getattr(event, "message_obj", None), "message", None)
         except Exception:  # noqa: BLE001
@@ -641,15 +785,27 @@ class ImageGenPlugin(Star):
             components = list(message)
         except TypeError:
             return None
+
+        for comp in components:
+            value = self._image_component_value(comp)
+            if value:
+                return await self._load_reference_source(value)
+
+        # QQ 引用/回复某张图片：AstrBot 会把被引用消息解析到 Reply.chain
         for comp in components:
             if comp is None:
                 continue
-            if not isinstance(comp, Image) and comp.__class__.__name__ != "Image":
+            if comp.__class__.__name__ != "Reply" and not hasattr(comp, "chain"):
                 continue
-            for attr in ("path", "file", "url"):
-                value = getattr(comp, attr, "") or ""
+            try:
+                chain = list(getattr(comp, "chain", None) or [])
+            except TypeError:
+                continue
+            for sub in chain:
+                value = self._image_component_value(sub)
                 if value:
-                    return await self._load_reference_source(str(value))
+                    logger.info("[imggen] 从引用消息中读取到参考图")
+                    return await self._load_reference_source(value)
         return None
 
     @staticmethod
@@ -762,9 +918,6 @@ class ImageGenPlugin(Star):
             retryable=last.retryable,
             status=last.status,
         )
-
-    def _save_results(self, results: list[ImageResult]) -> list[Path]:
-        return [path for path, _result in self._save_pairs(results)]
 
     async def _send_text(self, umo: str, text: str) -> bool:
         """按会话主动发送纯文本（工具后台任务用）。"""
@@ -1040,8 +1193,9 @@ class ImageGenPlugin(Star):
             negative_hint = settings.negative_as_hint and not (
                 self._chain and getattr(self._chain[0], "supports_negative", False)
             )
+            prompt_for_generation = await self._enhance_prompt(text, umo)
             final_prompt, negative = build_prompt(
-                style, text, negative_as_hint=negative_hint
+                style, prompt_for_generation, negative_as_hint=negative_hint
             )
             budget = max(
                 180.0,
@@ -1060,7 +1214,15 @@ class ImageGenPlugin(Star):
                     f"生成超时（超过 {int(budget)} 秒），请稍后重试或换更快的模型/服务商",
                     retryable=False,
                 ) from None
-            paths = await asyncio.to_thread(self._save_results, results)
+            meta = self._history_meta(
+                prompt=text,
+                style=style,
+                ratio=ratio,
+                count=count,
+                final_prompt=final_prompt,
+                source="tool",
+            )
+            paths = await asyncio.to_thread(self._save_results, results, meta)
             elapsed = time.monotonic() - started
             sent = await self._send_tool_result(umo, paths, style, elapsed)
             if not sent:
@@ -1094,6 +1256,60 @@ class ImageGenPlugin(Star):
             )
             if success:
                 self._maybe_cleanup()
+
+    async def _enhance_prompt(self, text: str, umo: str = "") -> str:
+        """可选：用 AstrBot 当前对话 LLM 扩写/翻译画面描述；失败回退原文。"""
+        settings = self.settings
+        if not settings.prompt_enhance or not text:
+            return text
+        provider = None
+        try:
+            getter = getattr(self.context, "get_using_provider_async", None)
+            if callable(getter):
+                provider = await getter(umo or None)
+            else:
+                getter = getattr(self.context, "get_using_provider", None)
+                if callable(getter):
+                    provider = getter(umo or None)
+                    if asyncio.iscoroutine(provider):
+                        provider = await provider
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[imggen] 获取提示词增强模型失败，使用原描述：{exc!r}")
+            return text
+        if provider is None or not hasattr(provider, "text_chat"):
+            logger.info("[imggen] 未找到可用的对话模型，跳过提示词增强")
+            return text
+        system_prompt = (
+            "你是 AI 绘画提示词优化器。把用户的画面描述扩写成具体、可直接用于文生图模型的提示词："
+            "补充主体细节、构图、光线、色彩、材质、镜头与氛围，保留原意；"
+            "不要添加文字、水印、边框，不要解释，只输出最终提示词。"
+            "如果原描述是中文，请输出英文提示词。"
+        )
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(prompt=text, system_prompt=system_prompt),
+                timeout=settings.prompt_enhance_timeout,
+            )
+            out = str(getattr(resp, "completion_text", "") or "")
+            if not out:
+                chain = getattr(resp, "result_chain", None)
+                if chain is not None and hasattr(chain, "get_plain_text"):
+                    out = str(chain.get_plain_text() or "")
+            out = out.strip()
+            if out.startswith("```"):
+                out = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", out).strip()
+            out = out.strip('"“”')
+            out = sanitize(out, settings.max_prompt_chars)
+            if not out:
+                return text
+            logger.info(f"[imggen] 提示词增强：{len(text)} -> {len(out)} 字符")
+            return out
+        except asyncio.TimeoutError:
+            logger.warning("[imggen] 提示词增强超时，使用原描述")
+            return text
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[imggen] 提示词增强失败，使用原描述：{exc!r}")
+            return text
 
     def _friendly_error(self, exc: ProviderError) -> str:
         # 配置指引类消息本身就是给用户看的，不再套一层“生成失败”
@@ -1217,6 +1433,7 @@ class ImageGenPlugin(Star):
             yield event.plain_result("❌ 插件尚未初始化完成，请稍后重试。")
             return
         user_key = self._user_key(event)
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
 
         try:
             await limiter.acquire(user_key)
@@ -1236,13 +1453,27 @@ class ImageGenPlugin(Star):
             negative_hint = self.settings.negative_as_hint and not (
                 self._chain and getattr(self._chain[0], "supports_negative", False)
             )
+            prompt_for_generation = (
+                spec.prompt
+                if reference is not None
+                else await self._enhance_prompt(spec.prompt, umo)
+            )
             final_prompt, negative = build_prompt(
-                style, spec.prompt, negative_as_hint=negative_hint
+                style, prompt_for_generation, negative_as_hint=negative_hint
             )
             results = await self._create_images(
                 final_prompt, negative, spec.count, spec.ratio, reference=reference
             )
-            paths = await asyncio.to_thread(self._save_results, results)
+            meta = self._history_meta(
+                prompt=spec.prompt,
+                style=style,
+                ratio=spec.ratio,
+                count=spec.count,
+                final_prompt=final_prompt,
+                edited=reference is not None,
+                source="chat",
+            )
+            paths = await asyncio.to_thread(self._save_results, results, meta)
             elapsed = time.monotonic() - started
             success = True
             yield self._build_success_result(
@@ -1285,6 +1516,15 @@ class ImageGenPlugin(Star):
             ("save_settings", self.api_save_settings, ["POST"], "保存服务商与默认设置"),
             ("switch_profile", self.api_switch_profile, ["POST"], "切换服务商线路"),
             ("delete_profile", self.api_delete_profile, ["POST"], "删除服务商线路"),
+            ("style_list", self.api_style_list, ["GET"], "风格管理列表"),
+            ("save_style", self.api_save_style, ["POST"], "新建或编辑风格"),
+            (
+                "delete_style",
+                self.api_delete_style,
+                ["POST"],
+                "删除自定义/恢复内置风格",
+            ),
+            ("toggle_style", self.api_toggle_style, ["POST"], "启用或停用风格"),
             ("generate", self.api_generate, ["POST"], "生成图片"),
             ("history", self.api_history, ["GET"], "最近生成"),
             ("thumb", self.api_thumb, ["GET"], "缩略图"),
@@ -1446,7 +1686,7 @@ class ImageGenPlugin(Star):
             return []
         records: list[tuple[float, Path, int]] = []
         for path in store.root.rglob("*"):
-            if not path.is_file() or path.suffix == ".part":
+            if not path.is_file() or not store._is_image(path):
                 continue
             try:
                 stat = path.stat()
@@ -1454,16 +1694,57 @@ class ImageGenPlugin(Star):
                 continue
             records.append((stat.st_mtime, path, stat.st_size))
         records.sort(key=lambda item: item[0], reverse=True)
-        return [
-            {
-                "name": f"{path.parent.name}/{path.name}",
-                "size": size,
-                "time": datetime.fromtimestamp(mtime).strftime("%m-%d %H:%M"),
-            }
-            for mtime, path, size in records[:limit]
-        ]
+        items = []
+        for mtime, path, size in records[:limit]:
+            meta = store.read_meta(path)
+            items.append(
+                {
+                    "name": f"{path.parent.name}/{path.name}",
+                    "size": size,
+                    "time": datetime.fromtimestamp(mtime).strftime("%m-%d %H:%M"),
+                    "prompt": str(meta.get("prompt") or "")[:500],
+                    "final_prompt": str(meta.get("final_prompt") or "")[:800],
+                    "style_id": str(meta.get("style_id") or ""),
+                    "style": str(meta.get("style") or ""),
+                    "ratio": str(meta.get("ratio") or ""),
+                    "count": int(meta.get("count") or 1),
+                    "provider": str(meta.get("provider") or ""),
+                    "model": str(meta.get("model") or ""),
+                    "edited": bool(meta.get("edited")),
+                    "source": str(meta.get("source") or ""),
+                    "has_meta": bool(meta),
+                }
+            )
+        return items
 
-    def _save_pairs(self, results: list[ImageResult]) -> list[tuple[Path, ImageResult]]:
+    def _history_meta(
+        self,
+        *,
+        prompt: str,
+        style: Style,
+        ratio: str,
+        count: int,
+        final_prompt: str = "",
+        edited: bool = False,
+        source: str = "",
+    ) -> dict:
+        return {
+            "prompt": truncate(prompt, 500),
+            "final_prompt": truncate(final_prompt, 800),
+            "style_id": style.id,
+            "style": style.name,
+            "ratio": ratio,
+            "count": int(count or 1),
+            "provider": self.settings.primary.kind,
+            "model": self.settings.primary.resolved_model(),
+            "edited": bool(edited),
+            "source": source,
+            "created_at": int(time.time()),
+        }
+
+    def _save_pairs(
+        self, results: list[ImageResult], meta: dict | None = None
+    ) -> list[tuple[Path, ImageResult]]:
         """保存图片并保留与 Provider 结果的对应关系。"""
         store = self._store
         if store is None:
@@ -1471,12 +1752,20 @@ class ImageGenPlugin(Star):
         pairs: list[tuple[Path, ImageResult]] = []
         for result in results:
             try:
-                pairs.append((store.save(result.content), result))
+                path = store.save(result.content)
+                if meta:
+                    store.write_meta(path, meta)
+                pairs.append((path, result))
             except (ValueError, OSError) as exc:
                 logger.warning(f"[imggen] 丢弃一张无效/不可写图片：{exc}")
         if not pairs:
             raise ProviderError("图片校验失败：返回内容不是有效图片", retryable=False)
         return pairs
+
+    def _save_results(
+        self, results: list[ImageResult], meta: dict | None = None
+    ) -> list[Path]:
+        return [path for path, _result in self._save_pairs(results, meta)]
 
     def _apply_reload(self) -> None:
         """重读配置与自定义风格（命令与界面共用）。"""
@@ -1670,6 +1959,8 @@ class ImageGenPlugin(Star):
                     "default_ratio": settings.default_ratio,
                     "default_images": settings.default_images,
                     "max_images": settings.max_images,
+                    "prompt_enhance": settings.prompt_enhance,
+                    "prompt_enhance_timeout": settings.prompt_enhance_timeout,
                     "ratios": list(RATIOS.keys()),
                     "styles": styles,
                     "providers": providers,
@@ -1783,6 +2074,16 @@ class ImageGenPlugin(Star):
                 1,
                 settings.max_images,
             )
+            prompt_enhance = as_bool(
+                payload.get("prompt_enhance", settings.prompt_enhance),
+                settings.prompt_enhance,
+            )
+            prompt_enhance_timeout = as_int(
+                payload.get("prompt_enhance_timeout", settings.prompt_enhance_timeout),
+                int(settings.prompt_enhance_timeout),
+                3,
+                120,
+            )
 
             updates = {
                 "openai_response_format": response_format,
@@ -1793,6 +2094,8 @@ class ImageGenPlugin(Star):
                 "default_style": style.id,
                 "default_ratio": ratio,
                 "default_images": default_images,
+                "prompt_enhance": prompt_enhance,
+                "prompt_enhance_timeout": prompt_enhance_timeout,
             }
             if backup_api_key:
                 updates["backup_api_key"] = backup_api_key
@@ -1949,6 +2252,108 @@ class ImageGenPlugin(Star):
             logger.error(f"[imggen] 删除服务商线路失败：{exc!r}")
             return self._web_err("删除线路失败，请查看 AstrBot 日志")
 
+    async def api_style_list(self):
+        try:
+            self._ensure()
+            rows = await asyncio.to_thread(self._style_admin_rows)
+            return self._web_ok({"styles": rows})
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[imggen] 风格列表读取失败：{exc!r}")
+            return self._web_err("风格列表读取失败，请查看日志")
+
+    async def api_save_style(self):
+        try:
+            payload = await self._json_body()
+            self._ensure()
+            try:
+                style_id, fields = self._parse_style_payload(payload)
+            except ValueError as exc:
+                return self._web_err(str(exc))
+            raw = self._load_styles_raw()
+            builtin_ids = {style.id for style in BUILTIN_STYLES}
+            if style_id in builtin_ids:
+                raw["override"][style_id] = fields
+                raw["styles"].pop(style_id, None)
+            else:
+                is_new = style_id not in raw["styles"]
+                raw["styles"][style_id] = fields
+                raw["override"].pop(style_id, None)
+                if is_new and style_id in raw["disable"]:
+                    raw["disable"].remove(style_id)
+            try:
+                await asyncio.to_thread(self._save_styles_raw, raw)
+            except OSError as exc:
+                logger.error(f"[imggen] 保存 styles.json 失败：{exc!r}")
+                return self._web_err("保存风格失败，请查看日志")
+            self._apply_reload()
+            rows = await asyncio.to_thread(self._style_admin_rows)
+            row = next((item for item in rows if item["id"] == style_id), None)
+            return self._web_ok({"style": row, "styles": rows})
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[imggen] 保存风格失败：{exc!r}")
+            return self._web_err("保存风格失败，请查看日志")
+
+    async def api_delete_style(self):
+        try:
+            payload = await self._json_body()
+            self._ensure()
+            style_id = as_str(payload.get("id")).strip().lower()
+            if not style_id:
+                return self._web_err("缺少风格 id")
+            raw = self._load_styles_raw()
+            builtin_ids = {style.id for style in BUILTIN_STYLES}
+            if style_id in builtin_ids:
+                if style_id not in raw["override"]:
+                    return self._web_err("内置风格没有自定义覆盖，无需恢复")
+                raw["override"].pop(style_id, None)
+                raw["styles"].pop(style_id, None)
+                action = "已恢复内置默认"
+            else:
+                if style_id not in raw["styles"]:
+                    return self._web_err("自定义风格不存在")
+                raw["styles"].pop(style_id, None)
+                raw["override"].pop(style_id, None)
+                if style_id in raw["disable"]:
+                    raw["disable"].remove(style_id)
+                action = "已删除自定义风格"
+            try:
+                await asyncio.to_thread(self._save_styles_raw, raw)
+            except OSError as exc:
+                logger.error(f"[imggen] 保存 styles.json 失败：{exc!r}")
+                return self._web_err("删除风格失败，请查看日志")
+            self._apply_reload()
+            rows = await asyncio.to_thread(self._style_admin_rows)
+            return self._web_ok({"action": action, "styles": rows})
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[imggen] 删除风格失败：{exc!r}")
+            return self._web_err("删除风格失败，请查看日志")
+
+    async def api_toggle_style(self):
+        try:
+            payload = await self._json_body()
+            self._ensure()
+            style_id = as_str(payload.get("id")).strip().lower()
+            enabled = as_bool(payload.get("enabled", True), True)
+            raw = self._load_styles_raw()
+            builtin_ids = {style.id for style in BUILTIN_STYLES}
+            if style_id not in builtin_ids and style_id not in raw["styles"]:
+                return self._web_err("风格不存在")
+            if enabled:
+                raw["disable"] = [x for x in raw["disable"] if x != style_id]
+            elif style_id not in raw["disable"]:
+                raw["disable"].append(style_id)
+            try:
+                await asyncio.to_thread(self._save_styles_raw, raw)
+            except OSError as exc:
+                logger.error(f"[imggen] 保存 styles.json 失败：{exc!r}")
+                return self._web_err("切换风格状态失败，请查看日志")
+            self._apply_reload()
+            rows = await asyncio.to_thread(self._style_admin_rows)
+            return self._web_ok({"enabled": enabled, "styles": rows})
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[imggen] 切换风格状态失败：{exc!r}")
+            return self._web_err("切换风格状态失败，请查看日志")
+
     async def api_generate(self):
         try:
             payload = await self._json_body()
@@ -2010,8 +2415,13 @@ class ImageGenPlugin(Star):
                 negative_hint = settings.negative_as_hint and not (
                     self._chain and getattr(self._chain[0], "supports_negative", False)
                 )
+                prompt_for_generation = (
+                    prompt
+                    if reference is not None
+                    else await self._enhance_prompt(prompt)
+                )
                 final_prompt, negative = build_prompt(
-                    style, prompt, negative_as_hint=negative_hint
+                    style, prompt_for_generation, negative_as_hint=negative_hint
                 )
                 if extra_negative:
                     negative = join_parts([negative, extra_negative])
@@ -2026,7 +2436,16 @@ class ImageGenPlugin(Star):
                     ),
                     timeout=timeout,
                 )
-                pairs = await asyncio.to_thread(self._save_pairs, results)
+                meta = self._history_meta(
+                    prompt=prompt,
+                    style=style,
+                    ratio=ratio,
+                    count=count,
+                    final_prompt=final_prompt,
+                    edited=reference is not None,
+                    source="web",
+                )
+                pairs = await asyncio.to_thread(self._save_pairs, results, meta)
                 images = []
                 for path, result in pairs:
                     thumb = await asyncio.to_thread(self._make_thumb_data_uri, path)
