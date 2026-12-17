@@ -57,6 +57,11 @@ class OpenAICompatProvider(ImageProvider):
             return ["url", "b64"]
         return ["url", "b64"]
 
+    @staticmethod
+    def _api_format(fmt: str) -> str:
+        """内部格式名 -> OpenAI 接口字段值（b64 必须发 b64_json）。"""
+        return "b64_json" if fmt == "b64" else fmt
+
     def _payload(self, prompt: str, count: int, size, fmt: str) -> dict:
         model_lower = self.model.lower()
         payload: dict = {
@@ -67,7 +72,7 @@ class OpenAICompatProvider(ImageProvider):
         }
         send_format = not (model_lower.startswith("gpt-image") and fmt == "b64")
         if send_format:
-            payload["response_format"] = fmt
+            payload["response_format"] = self._api_format(fmt)
         if self.quality and self.quality.lower() not in ("", "auto", "默认"):
             payload["quality"] = self.quality
         return payload
@@ -184,7 +189,7 @@ class OpenAICompatProvider(ImageProvider):
             self.model.lower().startswith("gpt-image") and fmt == "b64"
         )
         if send_format:
-            form.add_field("response_format", fmt)
+            form.add_field("response_format", self._api_format(fmt))
         if (
             keep_quality
             and self.quality

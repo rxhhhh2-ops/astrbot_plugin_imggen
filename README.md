@@ -387,6 +387,12 @@ astrbot_plugin_imggen/
 
 ## 更新记录
 
+### v2.0.2
+
+- 修复 OpenAI 兼容接口 `response_format` 字段值：内部 `b64` 现在正确发送为接口要求的 `b64_json`（生成 `/images/generations` 与图生图 `/images/edits` 两处都已修复）；
+- 解决部分中转站返回 `REQUEST_VALIDATION_ERROR：这个接口只支持返回图片数据，请在客户端选择编码图片（Base64）` 的问题；
+- 新增 b64_json 字段回归测试，离线测试 **312 项**（core 98 / providers 69 / harness 145）。
+
 ### v2.0.1
 
 - 修复升级后浏览器缓存旧版 `app.js` / `style.css` 导致设置页模型大列表、提供商编辑器失效的问题：页面静态资源增加版本号查询参数强制刷新；
