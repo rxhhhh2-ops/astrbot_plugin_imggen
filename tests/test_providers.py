@@ -862,6 +862,69 @@ async def case_openai_b64_json_name():
         await runner.cleanup()
 
 
+async def case_openai_url_rejected_retry_b64():
+    print("== OpenAI 兼容：url 被拒 Base64 提示后回退 ==")
+    formats = []
+
+    async def gen(request):
+        payload = await request.json()
+        formats.append(payload.get("response_format"))
+        if payload.get("response_format") == "url":
+            return web.json_response(
+                {
+                    "error": {
+                        "code": "REQUEST_VALIDATION_ERROR",
+                        "message": "这个接口只支持返回图片数据，请在客户端选择编码图片（Base64）。",
+                    }
+                },
+                status=400,
+            )
+        return web.json_response({"data": [{"b64_json": PNG_B64}]})
+
+    async def edits(request):
+        form = await request.post()
+        fmt = form.get("response_format")
+        formats.append(fmt)
+        if fmt == "url":
+            return web.json_response(
+                {"error": {"message": "请在客户端选择编码图片（Base64）"}}, status=400
+            )
+        return web.json_response({"data": [{"b64_json": PNG_B64}]})
+
+    app = web.Application()
+    app.router.add_post("/v1/images/generations", gen)
+    app.router.add_post("/v1/images/edits", edits)
+    runner, base = await start(app)
+    try:
+        profile = ProviderProfile(
+            kind="openai", api_key="k", base_url=base + "/v1", model="flux.1-schnell"
+        )
+        provider = OpenAICompatProvider(profile, request_timeout=10, max_retries=0)
+        async with aiohttp.ClientSession() as session:
+            results = await provider.generate(
+                session, prompt="cat", negative="", n=1, ratio="1:1"
+            )
+            check(len(results) == 1, "url 被拒后 b64_json 生成成功")
+            await provider.edit(
+                session,
+                prompt="改图",
+                negative="",
+                n=1,
+                ratio="1:1",
+                image=ReferenceImage(PNG, "image/png", "ref.png"),
+            )
+        check(
+            formats[:2] == ["url", "b64_json"],
+            f"生成接口从 url 回退 b64_json（实际 {formats[:2]}）",
+        )
+        check(
+            formats[2:4] == ["url", "b64_json"],
+            f"图生图接口从 url 回退 b64_json（实际 {formats[2:4]}）",
+        )
+    finally:
+        await runner.cleanup()
+
+
 async def case_openai_edit():
     print("== OpenAI 兼容：图生图 /images/edits ==")
     captured = {}
@@ -1067,6 +1130,7 @@ async def main():
     await case_download_large_image()
     await case_error_body_truncated()
     await case_openai_b64_json_name()
+    await case_openai_url_rejected_retry_b64()
     await case_openai_edit()
     await case_openai_edit_url()
     await case_openai_edit_strip_format()

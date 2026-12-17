@@ -387,6 +387,11 @@ astrbot_plugin_imggen/
 
 ## 更新记录
 
+### v2.0.3
+
+- 补强 Base64 回退：auto 模式先请求 `url` 时，若服务商返回 400 并提示“只支持返回图片数据/编码图片（Base64）”，会自动改用 `b64_json` 重试；生成与图生图都生效；
+- 新增 url 被 400 拒绝后回退 b64_json 的回归测试，离线测试 **315 项**（core 98 / providers 72 / harness 145）。
+
 ### v2.0.2
 
 - 修复 OpenAI 兼容接口 `response_format` 字段值：内部 `b64` 现在正确发送为接口要求的 `b64_json`（生成 `/images/generations` 与图生图 `/images/edits` 两处都已修复）；

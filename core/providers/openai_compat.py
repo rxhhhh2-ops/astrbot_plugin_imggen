@@ -62,6 +62,15 @@ class OpenAICompatProvider(ImageProvider):
         """内部格式名 -> OpenAI 接口字段值（b64 必须发 b64_json）。"""
         return "b64_json" if fmt == "b64" else fmt
 
+    @staticmethod
+    def _is_base64_hint(exc: ProviderError) -> bool:
+        """服务商 400 提示“只支持 Base64/编码图片”时，允许从 url 回退 b64。"""
+        lowered = (exc.message or "").lower()
+        return any(
+            key in lowered
+            for key in ("base64", "b64", "编码图片", "图片数据", "response_format")
+        )
+
     def _payload(self, prompt: str, count: int, size, fmt: str) -> dict:
         model_lower = self.model.lower()
         payload: dict = {
@@ -141,6 +150,9 @@ class OpenAICompatProvider(ImageProvider):
                     exc.retryable
                     or "不是合法 JSON" in exc.message
                     or (fmt == "url" and exc.status not in (400, 401, 403))
+                    or (
+                        fmt == "url" and exc.status == 400 and self._is_base64_hint(exc)
+                    )
                 )
                 if has_next and retry_other:
                     logger.warning(
@@ -276,6 +288,9 @@ class OpenAICompatProvider(ImageProvider):
                     exc.retryable
                     or "不是合法 JSON" in exc.message
                     or (fmt == "url" and exc.status not in (400, 401, 403))
+                    or (
+                        fmt == "url" and exc.status == 400 and self._is_base64_hint(exc)
+                    )
                 )
                 if has_next and retry_other:
                     logger.warning(
