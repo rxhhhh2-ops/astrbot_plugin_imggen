@@ -53,6 +53,7 @@ def build_prompt(
     include_style: bool = True,
     negative_as_hint: bool = True,
     preset=None,
+    extra_negative: str = "",
 ) -> tuple[str, str]:
     """返回 (最终提示词, 负面提示词)。
 
@@ -72,6 +73,7 @@ def build_prompt(
             negative_parts.append(style_negative)
         else:
             negative_parts.append(", ".join(preset.negative))
+        negative_parts.append(extra_negative)
         positive_parts.append(user_prompt)
         prompt = ", ".join(
             part.strip(" ,") for part in positive_parts if part and part.strip(" ,")
@@ -87,9 +89,9 @@ def build_prompt(
             prompt = f"{prompt}, avoid: {negative}" if prompt else f"avoid: {negative}"
         return prompt, negative
     if not include_style:
-        return user_prompt, ""
+        return user_prompt, (extra_negative or "")
     prompt = join_parts([style.prefix, user_prompt, style.suffix])
-    negative = style.negative or ""
+    negative = join_parts([style.negative, extra_negative])
     if negative and negative_as_hint:
         prompt = join_parts([prompt, f"画面中避免出现：{negative}"])
     return prompt, negative

@@ -231,6 +231,7 @@
   function applyHistory(item) {
     $("prompt").value = item.prompt || item.final_prompt || "";
     $("prompt-count").textContent = String($("prompt").value.length);
+    $("negative").value = item.negative || "";
     var styleSelect = $("style");
     if (item.style_id) {
       var hasStyle = Array.prototype.some.call(

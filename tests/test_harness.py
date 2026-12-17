@@ -614,6 +614,29 @@ async def main():
         "非 OpenAI 兼容服务商拒绝图生图",
     )
 
+    print("== 正负面提示词参数 ==")
+    spec = plugin._parse_request("一只猫 --负面 模糊, 畸形")
+    check(
+        spec.prompt == "一只猫" and spec.negative == "模糊, 畸形",
+        "解析 --负面 参数",
+    )
+    spec = plugin._parse_request("正面：一只猫 负面：模糊, 多余手指")
+    check(
+        spec.prompt == "一只猫" and spec.negative == "模糊, 多余手指",
+        "解析 正面/负面 标签",
+    )
+    neg_event = AstrMessageEvent("画 一只猫 --负面 模糊")
+    await drive(plugin.draw_cmd, neg_event)
+    check(len(chain_paths(neg_event)) >= 1, "带负面提示词可正常出图")
+    neg_hist = await asyncio.to_thread(plugin._list_recent_images, 1)
+    check(
+        neg_hist
+        and "画面中避免出现：" in neg_hist[0]["final_prompt"]
+        and neg_hist[0]["final_prompt"].endswith("模糊")
+        and neg_hist[0]["negative"] == "模糊",
+        "独立负面提示词进入最终提示词并写入历史",
+    )
+
     # 上一个临时插件把共享 providers.json 写成了 gemini，这里清掉让主插件按自己的配置重建
     try:
         (
@@ -1039,6 +1062,41 @@ async def main():
     check(
         all(ord(ch) < 128 for ch in final_prompt),
         "NovelAI 最终提示词为纯英文",
+    )
+
+    class NaiLLM:
+        async def text_chat(self, prompt="", system_prompt="", **kwargs):
+            text = "ugly, extra ears" if "模糊" in prompt else "a cat"
+            return type("Resp", (), {"completion_text": text})()
+
+    async def nai_provider(umo=None):
+        return NaiLLM()
+
+    nai_plugin.context.get_using_provider_async = nai_provider
+
+    async def nai_generate_body():
+        return {
+            "prompt": "一只猫",
+            "negative": "模糊",
+            "style": "general",
+            "ratio": "1:1",
+            "count": 1,
+        }
+
+    nai_plugin._json_body = nai_generate_body
+    nai_gen = await nai_plugin.api_generate()
+    check(nai_gen.get("status") == "ok", "NovelAI 带独立负面词生成成功")
+    nai_hist2 = await asyncio.to_thread(nai_plugin._list_recent_images, 1)
+    nai_final = nai_hist2[0]["final_prompt"] if nai_hist2 else ""
+    check(
+        "a cat" in nai_final
+        and "ugly, extra ears" in nai_final
+        and "avoid:" in nai_final,
+        "NovelAI 自动翻译并合并独立负面提示词",
+    )
+    check(
+        all(ord(ch) < 128 for ch in nai_final),
+        "NovelAI 独立负面词翻译后仍为纯英文",
     )
     await nai_plugin.terminate()
 

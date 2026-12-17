@@ -114,7 +114,7 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
     from core.styles import BUILTIN_STYLES, Style, StyleBook  # type: ignore
 
 PLUGIN_NAME = "astrbot_plugin_imggen"
-PLUGIN_VERSION = "2.1.0"
+PLUGIN_VERSION = "2.2.0"
 COMMAND_NAMES = ("画", "绘画", "画图", "生图", "draw", "imagine", "绘制")
 STYLE_COMMAND_NAMES = ("画风", "风格", "画风列表")
 STATUS_COMMAND_NAMES = ("画状态", "生图状态", "绘图状态")
@@ -215,11 +215,24 @@ _RATIO_FLAG = re.compile(
 _STYLE_FLAG = re.compile(r"--(?:style|风格)\s*[=:：]?\s*([^\s，,]+)", re.I)
 _INLINE_STYLE = re.compile(r"(?:风格|画风)\s*[=:：]\s*([^\s，,]+)")
 _INLINE_RATIO = re.compile(r"(?:比例|尺寸)\s*[=:：]\s*([0-9a-zA-Z:：x×*]+)")
+_NEG_FLAG = re.compile(
+    r"--(?:negative|neg|负面|负面提示词|avoid|不要)\s*(?:[=:：]\s*|\s+)"
+    r"(?:\"([^\"]+)\"|'([^']+)'|(.+?))"
+    r"(?=\s+--[A-Za-z一-鿿]+|$)",
+    re.I,
+)
+_NEG_LABEL = re.compile(
+    r"(?:^|\s)(?:负面|负向|negative)\s*[:：]\s*(.+?)"
+    r"(?=\s+(?:正面|positive)\s*[:：]|$)",
+    re.I,
+)
+_POS_LABEL = re.compile(r"(?:^|\s)(?:正面|positive)\s*[:：]\s*", re.I)
 
 
 @dataclass
 class RequestSpec:
     prompt: str = ""
+    negative: str = ""
     style: Style | None = None
     ratio: str = "1:1"
     count: int = 1
@@ -589,10 +602,31 @@ class ImageGenPlugin(Star):
         }
         return style_id, fields
 
+    @staticmethod
+    def _extract_negative(text: str) -> tuple[str, str]:
+        """从命令文本中拆出独立负面提示词（--负面 / 负面：...）。"""
+        raw = str(text or "")
+        negative_parts: list[str] = []
+        match = _NEG_FLAG.search(raw)
+        if match:
+            value = match.group(1) or match.group(2) or match.group(3) or ""
+            if value.strip():
+                negative_parts.append(value.strip())
+            raw = raw[: match.start()] + " " + raw[match.end() :]
+        match = _NEG_LABEL.search(raw)
+        if match:
+            value = match.group(1).strip()
+            if value:
+                negative_parts.append(value)
+            raw = raw[: match.start()] + " " + raw[match.end() :]
+        raw = _POS_LABEL.sub("", raw, count=1)
+        return raw.strip(), ", ".join(negative_parts).strip()
+
     def _parse_request(self, text: str) -> RequestSpec:
         book = self._stylebook()
         settings = self.settings
-        raw = (text or "").strip()
+        raw, negative_raw = self._extract_negative(text)
+        raw = raw.strip()
         if not raw:
             return RequestSpec(error=USAGE)
         if raw.lower() in _HELP_WORDS:
@@ -654,6 +688,7 @@ class ImageGenPlugin(Star):
         )
         return RequestSpec(
             prompt=prompt,
+            negative=sanitize(negative_raw, 300),
             style=style,
             ratio=ratio,
             count=settings.allowed_images(count),
@@ -1171,6 +1206,7 @@ class ImageGenPlugin(Star):
         text: str,
         ratio: str,
         count: int,
+        negative_text: str = "",
     ) -> bool:
         """工具后台生成任务：不受 AstrBot 工具 120s 超时限制，返回是否成功。"""
         record = self._tool_jobs.get(job_id)
@@ -1218,11 +1254,15 @@ class ImageGenPlugin(Star):
             prompt_for_generation, preset = await self._prepare_prompt_for_model(
                 prompt_for_generation, model_name, umo
             )
+            negative_for_generation = await self._prepare_negative_for_model(
+                negative_text, umo, preset
+            )
             final_prompt, negative = build_prompt(
                 style,
                 prompt_for_generation,
                 negative_as_hint=negative_hint,
                 preset=preset,
+                extra_negative=negative_for_generation,
             )
             budget = max(
                 180.0,
@@ -1256,6 +1296,7 @@ class ImageGenPlugin(Star):
                 final_prompt=final_prompt,
                 source="tool",
                 model_info=model_info,
+                negative=negative_text,
             )
             paths = await asyncio.to_thread(self._save_results, results, meta)
             elapsed = time.monotonic() - started
@@ -1416,6 +1457,22 @@ class ImageGenPlugin(Star):
         translated = await self._translate_to_english(text, umo)
         return translated, preset
 
+    async def _prepare_negative_for_model(
+        self, negative: str, umo: str = "", preset=None
+    ) -> str:
+        """英文标签模型下把用户单独的负面提示词也转成英文。"""
+        text = (negative or "").strip()
+        if not text:
+            return ""
+        if preset is None:
+            return text
+        if not getattr(preset, "english_only", False):
+            return text
+        if is_ascii_prompt(text):
+            return text
+        translated = await self._translate_to_english(text, umo)
+        return translated or text
+
     def _friendly_error(self, exc: ProviderError) -> str:
         # 配置指引类消息本身就是给用户看的，不再套一层“生成失败”
         if exc.message.startswith(("⚠️", "🔒", "🚫", "⏳")):
@@ -1570,11 +1627,15 @@ class ImageGenPlugin(Star):
             prompt_for_generation, preset = await self._prepare_prompt_for_model(
                 prompt_for_generation, model_name, umo
             )
+            negative_for_generation = await self._prepare_negative_for_model(
+                spec.negative, umo, preset
+            )
             final_prompt, negative = build_prompt(
                 style,
                 prompt_for_generation,
                 negative_as_hint=negative_hint,
                 preset=preset,
+                extra_negative=negative_for_generation,
             )
             results = await self._create_images(
                 final_prompt,
@@ -1594,6 +1655,7 @@ class ImageGenPlugin(Star):
                 edited=reference is not None,
                 source="chat",
                 model_info=model_info,
+                negative=spec.negative,
             )
             paths = await asyncio.to_thread(self._save_results, results, meta)
             elapsed = time.monotonic() - started
@@ -1826,6 +1888,7 @@ class ImageGenPlugin(Star):
                     "size": size,
                     "time": datetime.fromtimestamp(mtime).strftime("%m-%d %H:%M"),
                     "prompt": str(meta.get("prompt") or "")[:500],
+                    "negative": str(meta.get("negative") or "")[:300],
                     "final_prompt": str(meta.get("final_prompt") or "")[:800],
                     "style_id": str(meta.get("style_id") or ""),
                     "style": str(meta.get("style") or ""),
@@ -1851,6 +1914,7 @@ class ImageGenPlugin(Star):
         edited: bool = False,
         source: str = "",
         model_info: dict | None = None,
+        negative: str = "",
     ) -> dict:
         provider = (model_info or {}).get("kind") or self.settings.primary.kind
         model = (model_info or {}).get(
@@ -1858,6 +1922,7 @@ class ImageGenPlugin(Star):
         ) or self.settings.primary.resolved_model()
         return {
             "prompt": truncate(prompt, 500),
+            "negative": truncate(negative, 300),
             "final_prompt": truncate(final_prompt, 800),
             "style_id": style.id,
             "style": style.name,
@@ -2499,7 +2564,7 @@ class ImageGenPlugin(Star):
             except (TypeError, ValueError):
                 raw_count = 0
             count = settings.allowed_images(raw_count or None)
-            extra_negative = sanitize(str(payload.get("negative") or ""), 200)
+            extra_negative = sanitize(str(payload.get("negative") or ""), 300)
 
             limiter = self._limiter
             if limiter is None:
@@ -2523,18 +2588,16 @@ class ImageGenPlugin(Star):
                 prompt_for_generation, preset = await self._prepare_prompt_for_model(
                     prompt_for_generation, model_name
                 )
+                negative_for_generation = await self._prepare_negative_for_model(
+                    extra_negative, "", preset
+                )
                 final_prompt, negative = build_prompt(
                     style,
                     prompt_for_generation,
                     negative_as_hint=negative_hint,
                     preset=preset,
+                    extra_negative=negative_for_generation,
                 )
-                if extra_negative:
-                    negative = join_parts([negative, extra_negative])
-                    if negative_hint:
-                        final_prompt = join_parts(
-                            [final_prompt, f"画面中避免出现：{extra_negative}"]
-                        )
                 timeout = settings.request_timeout * (len(self._chain) + 1) + 30
                 results = await asyncio.wait_for(
                     self._create_images(
@@ -2550,6 +2613,7 @@ class ImageGenPlugin(Star):
                     final_prompt=final_prompt,
                     edited=reference is not None,
                     source="web",
+                    negative=extra_negative,
                 )
                 pairs = await asyncio.to_thread(self._save_pairs, results, meta)
                 images = []
@@ -3130,6 +3194,7 @@ class ImageGenPlugin(Star):
         style: str = "auto",
         aspect_ratio: str = "",
         num_images: int = 0,
+        negative_prompt: str = "",
         **kwargs,
     ) -> str:
         """根据文字描述生成图片，并把图片直接发送给用户。当用户明确要求画画、作图、配图、生成图片、海报、头像、表情包、壁纸时调用。
@@ -3139,6 +3204,7 @@ class ImageGenPlugin(Star):
             style(string): 风格 id 或中文名，例如 anime/二次元、guofeng/国风水墨、photoreal/写实摄影、pixel/像素风；不确定时传 auto。
             aspect_ratio(string): 可选画面比例，例如 16:9、1:1、9:16、3:4；不确定留空。
             num_images(number): 可选生成张数，默认 1，超过上限会被截断。
+            negative_prompt(string): 可选独立负面提示词，例如 lowres, bad anatomy, watermark。
         """
         if not self.settings.tool_enabled:
             return "生图工具已被管理员关闭。"
@@ -3165,6 +3231,14 @@ class ImageGenPlugin(Star):
                 num_images = int(raw_count) if raw_count is not None else 0
             except (TypeError, ValueError):
                 num_images = 0
+        if not negative_prompt:
+            negative_prompt = str(
+                kwargs.get("negative")
+                or kwargs.get("negative_prompt")
+                or kwargs.get("负面")
+                or kwargs.get("负面提示词")
+                or ""
+            )
         if kwargs:
             logger.info(f"[imggen] 工具收到未识别参数，已忽略：{sorted(kwargs.keys())}")
 
@@ -3181,6 +3255,7 @@ class ImageGenPlugin(Star):
         self._ensure()
         settings = self.settings
         text = sanitize(prompt, settings.max_prompt_chars)
+        negative_text = sanitize(str(negative_prompt or ""), 300)
         if not text:
             return "请先给出具体的画面描述。"
         block = self._check_prompt(text)
@@ -3239,6 +3314,7 @@ class ImageGenPlugin(Star):
                 "text": text,
                 "ratio": ratio,
                 "count": count,
+                "negative_text": negative_text,
             }
         )
         logger.info(
