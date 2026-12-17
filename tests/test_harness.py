@@ -989,6 +989,59 @@ async def main():
     fallback = await enhance_plugin._enhance_prompt("一只猫", "test:Group:1")
     check(fallback == "一只猫", "提示词增强失败回退原描述")
 
+    print("== 模型提示词预设 ==")
+    enhance_plugin.context.get_using_provider_async = fake_provider
+    translated, preset = await enhance_plugin._prepare_prompt_for_model(
+        "一只猫", "nai-diffusion-4-5-full", "test:Group:1"
+    )
+    check(
+        translated == "a cute cat, cinematic lighting"
+        and preset is not None
+        and preset.id == "novelai",
+        "NovelAI 模型自动翻译为英文并匹配预设",
+    )
+
+    nai_plugin = make_plugin()
+
+    async def add_nai_provider():
+        return {
+            "name": "NAI 中转",
+            "kind": "mock",
+            "base_url": "",
+            "api_key": "",
+            "quality": "auto",
+            "models": ["nai-diffusion-4-5-full"],
+        }
+
+    nai_plugin._json_body = add_nai_provider
+    added_nai = await nai_plugin.api_save_provider()
+    nai_id = added_nai["data"]["provider"]["id"]
+    nai_uid = f"{nai_id}::nai-diffusion-4-5-full"
+
+    async def switch_nai():
+        return {"uid": nai_uid}
+
+    nai_plugin._json_body = switch_nai
+    nai_switched = await nai_plugin.api_switch_model()
+    check(
+        nai_switched["data"].get("model_preset", {}).get("id") == "novelai",
+        "切换模型接口返回 NovelAI 预设",
+    )
+    nai_event = AstrMessageEvent("画 a cat")
+    await drive(nai_plugin.draw_cmd, nai_event)
+    check(len(chain_paths(nai_event)) == 1, "NovelAI 预设模型可正常出图")
+    nai_hist = await asyncio.to_thread(nai_plugin._list_recent_images, 1)
+    final_prompt = nai_hist[0]["final_prompt"] if nai_hist else ""
+    check(
+        "masterpiece" in final_prompt and "avoid:" in final_prompt,
+        "生成时自动附加 NovelAI 正负面提示词",
+    )
+    check(
+        all(ord(ch) < 128 for ch in final_prompt),
+        "NovelAI 最终提示词为纯英文",
+    )
+    await nai_plugin.terminate()
+
     print("== 生命周期 ==")
     await plugin.terminate()
     check(plugin._http is None, "terminate 关闭并释放 HTTP 会话")

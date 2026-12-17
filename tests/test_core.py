@@ -21,6 +21,7 @@ import fake_boot  # noqa: F401,E402  # 提供 astrbot.api.logger
 from core.breaker import ProviderBreaker  # noqa: E402
 from core.config import ProviderProfile, RuntimeSettings  # noqa: E402
 from core.limits import LimitError, UsageLimiter  # noqa: E402
+from core.model_presets import resolve_model_preset  # noqa: E402
 from core.catalog import CatalogError, ProviderCatalog  # noqa: E402
 from core.prompt import (  # noqa: E402
     build_prompt,
@@ -471,6 +472,23 @@ def test_catalog():
     )
 
 
+def test_model_presets():
+    print("== 模型提示词预设 ==")
+    preset = resolve_model_preset("nai-diffusion-4-5-full")
+    check(preset is not None and preset.id == "novelai", "识别 NovelAI 模型")
+    check(resolve_model_preset("gpt-image-1") is None, "普通模型不附加标签预设")
+
+    book = StyleBook()
+    style = book.get("anime")
+    prompt, negative = build_prompt(style, "1girl, cat", preset=preset)
+    check("masterpiece" in prompt and "very aesthetic" in prompt, "自动附加正面质量词")
+    check("avoid:" in prompt and "lowres" in negative, "自动附加英文负面词")
+    check(
+        all(ord(ch) < 128 for ch in prompt + negative),
+        "NovelAI 预设正负面提示词保持纯英文",
+    )
+
+
 def test_config():
     print("== 配置 ==")
     settings = RuntimeSettings.from_mapping({})
@@ -531,6 +549,7 @@ def main():
     asyncio.run(_limits_case())
     test_breaker()
     test_catalog()
+    test_model_presets()
     test_config()
     print(f"\n全部通过：{passed} 项")
 

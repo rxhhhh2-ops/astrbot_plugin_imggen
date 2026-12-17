@@ -58,6 +58,7 @@ try:  # 作为包加载（正常安装方式）
     )
     from .core.catalog import CatalogError, ProviderCatalog
     from .core.limits import LimitError, UsageLimiter
+    from .core.model_presets import is_ascii_prompt, resolve_model_preset
     from .core.prompt import (
         build_prompt,
         join_parts,
@@ -91,6 +92,7 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
     )
     from core.catalog import CatalogError, ProviderCatalog  # type: ignore
     from core.limits import LimitError, UsageLimiter  # type: ignore
+    from core.model_presets import is_ascii_prompt, resolve_model_preset  # type: ignore
     from core.prompt import (  # type: ignore
         build_prompt,
         join_parts,
@@ -112,7 +114,7 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
     from core.styles import BUILTIN_STYLES, Style, StyleBook  # type: ignore
 
 PLUGIN_NAME = "astrbot_plugin_imggen"
-PLUGIN_VERSION = "2.0.3"
+PLUGIN_VERSION = "2.1.0"
 COMMAND_NAMES = ("画", "绘画", "画图", "生图", "draw", "imagine", "绘制")
 STYLE_COMMAND_NAMES = ("画风", "风格", "画风列表")
 STATUS_COMMAND_NAMES = ("画状态", "生图状态", "绘图状态")
@@ -1209,9 +1211,18 @@ class ImageGenPlugin(Star):
             negative_hint = settings.negative_as_hint and not (
                 chain and getattr(chain[0], "supports_negative", False)
             )
+            model_name = (model_info or {}).get(
+                "model"
+            ) or settings.primary.resolved_model()
             prompt_for_generation = await self._enhance_prompt(text, umo)
+            prompt_for_generation, preset = await self._prepare_prompt_for_model(
+                prompt_for_generation, model_name, umo
+            )
             final_prompt, negative = build_prompt(
-                style, prompt_for_generation, negative_as_hint=negative_hint
+                style,
+                prompt_for_generation,
+                negative_as_hint=negative_hint,
+                preset=preset,
             )
             budget = max(
                 180.0,
@@ -1334,6 +1345,76 @@ class ImageGenPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[imggen] 提示词增强失败，使用原描述：{exc!r}")
             return text
+
+    @staticmethod
+    def _preset_payload(preset) -> dict | None:
+        if preset is None:
+            return None
+        return {
+            "id": preset.id,
+            "name": preset.name,
+            "positive": list(preset.positive),
+            "negative": list(preset.negative),
+            "english_only": bool(preset.english_only),
+        }
+
+    async def _translate_to_english(self, text: str, umo: str = "") -> str:
+        """NovelAI/Pony 等英文标签模型：把中文描述转成英文，失败回退原文。"""
+        if not text or is_ascii_prompt(text):
+            return text
+        provider = None
+        try:
+            getter = getattr(self.context, "get_using_provider_async", None)
+            if callable(getter):
+                provider = await getter(umo or None)
+            else:
+                getter = getattr(self.context, "get_using_provider", None)
+                if callable(getter):
+                    provider = getter(umo or None)
+                    if asyncio.iscoroutine(provider):
+                        provider = await provider
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[imggen] 获取翻译模型失败，保留原描述：{exc!r}")
+            return text
+        if provider is None or not hasattr(provider, "text_chat"):
+            logger.info("[imggen] 未找到可用的对话模型，无法把描述翻译成英文")
+            return text
+        system_prompt = (
+            "Translate the following image generation prompt into English. "
+            "Keep all style tags, quality tags and weights unchanged. "
+            "Do not explain, do not add anything else; output only the English prompt."
+        )
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(prompt=text, system_prompt=system_prompt),
+                timeout=float(self.settings.prompt_enhance_timeout or 20),
+            )
+            out = str(getattr(resp, "completion_text", "") or "")
+            if not out:
+                chain = getattr(resp, "result_chain", None)
+                if chain is not None and hasattr(chain, "get_plain_text"):
+                    out = str(chain.get_plain_text() or "")
+            out = sanitize(out.strip().strip('"“”'), self.settings.max_prompt_chars)
+            if out and is_ascii_prompt(out):
+                logger.info(
+                    f"[imggen] 模型预设英文翻译：{len(text)} -> {len(out)} 字符"
+                )
+                return out
+            return text
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[imggen] 模型预设英文翻译失败，保留原描述：{exc!r}")
+            return text
+
+    async def _prepare_prompt_for_model(
+        self, text: str, model_name: str, umo: str = ""
+    ) -> tuple[str, object | None]:
+        preset = resolve_model_preset(model_name)
+        if preset is None or not preset.english_only:
+            return text, preset
+        if is_ascii_prompt(text):
+            return text, preset
+        translated = await self._translate_to_english(text, umo)
+        return translated, preset
 
     def _friendly_error(self, exc: ProviderError) -> str:
         # 配置指引类消息本身就是给用户看的，不再套一层“生成失败”
@@ -1478,13 +1559,22 @@ class ImageGenPlugin(Star):
             negative_hint = eff_settings.negative_as_hint and not (
                 eff_chain and getattr(eff_chain[0], "supports_negative", False)
             )
+            model_name = (model_info or {}).get(
+                "model"
+            ) or eff_settings.primary.resolved_model()
             prompt_for_generation = (
                 spec.prompt
                 if reference is not None
                 else await self._enhance_prompt(spec.prompt, umo)
             )
+            prompt_for_generation, preset = await self._prepare_prompt_for_model(
+                prompt_for_generation, model_name, umo
+            )
             final_prompt, negative = build_prompt(
-                style, prompt_for_generation, negative_as_hint=negative_hint
+                style,
+                prompt_for_generation,
+                negative_as_hint=negative_hint,
+                preset=preset,
             )
             results = await self._create_images(
                 final_prompt,
@@ -1918,6 +2008,7 @@ class ImageGenPlugin(Star):
                 providers.append(item)
             models = catalog.all_models()
             active = catalog.active_model() or {}
+            active_preset = resolve_model_preset(active.get("model", ""))
             provider_kinds = [
                 {
                     "id": kind,
@@ -1952,6 +2043,7 @@ class ImageGenPlugin(Star):
                     "providers": providers,
                     "active_uid": catalog.active_uid,
                     "active_model": active,
+                    "model_preset": self._preset_payload(active_preset),
                     "provider_kinds": provider_kinds,
                     "openai_response_format": settings.openai_response_format,
                     "backup_enabled": as_bool(
@@ -2124,6 +2216,11 @@ class ImageGenPlugin(Star):
                     "ready": self.settings.chain_ready(),
                     "active_uid": catalog.active_uid,
                     "active_model": catalog.active_model() or {},
+                    "model_preset": self._preset_payload(
+                        resolve_model_preset(
+                            (catalog.active_model() or {}).get("model", "")
+                        )
+                    ),
                     "models": catalog.all_models(),
                 }
             )
@@ -2206,6 +2303,11 @@ class ImageGenPlugin(Star):
                     "models": catalog.all_models(),
                     "active_uid": catalog.active_uid,
                     "active_model": catalog.active_model() or {},
+                    "model_preset": self._preset_payload(
+                        resolve_model_preset(
+                            (catalog.active_model() or {}).get("model", "")
+                        )
+                    ),
                     "ready": self.settings.chain_ready(),
                 }
             )
@@ -2237,6 +2339,11 @@ class ImageGenPlugin(Star):
                     "models": catalog.all_models(),
                     "active_uid": catalog.active_uid,
                     "active_model": catalog.active_model() or {},
+                    "model_preset": self._preset_payload(
+                        resolve_model_preset(
+                            (catalog.active_model() or {}).get("model", "")
+                        )
+                    ),
                     "ready": self.settings.chain_ready(),
                 }
             )
@@ -2412,8 +2519,15 @@ class ImageGenPlugin(Star):
                     if reference is not None
                     else await self._enhance_prompt(prompt)
                 )
+                model_name = settings.primary.resolved_model()
+                prompt_for_generation, preset = await self._prepare_prompt_for_model(
+                    prompt_for_generation, model_name
+                )
                 final_prompt, negative = build_prompt(
-                    style, prompt_for_generation, negative_as_hint=negative_hint
+                    style,
+                    prompt_for_generation,
+                    negative_as_hint=negative_hint,
+                    preset=preset,
                 )
                 if extra_negative:
                     negative = join_parts([negative, extra_negative])

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 
+from .model_presets import english_style
 from .styles import Style
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -51,13 +52,40 @@ def build_prompt(
     *,
     include_style: bool = True,
     negative_as_hint: bool = True,
+    preset=None,
 ) -> tuple[str, str]:
     """返回 (最终提示词, 负面提示词)。
 
     - include_style=False 时只用用户原文（例如用户明确说“不要加任何风格”）；
-    - negative_as_hint 仅对不支持 negative_prompt 的服务商生效，由调用方决定。
+    - negative_as_hint 仅对不支持 negative_prompt 的服务商生效，由调用方决定；
+    - preset 为 NovelAI/Pony 等模型预设时，使用英文质量词与英文风格模板。
     """
     user_prompt = (user_prompt or "").strip()
+    if preset is not None and getattr(preset, "english_only", False):
+        positive_parts: list[str] = []
+        negative_parts: list[str] = []
+        if include_style:
+            positive_parts.append(", ".join(preset.positive))
+            style_positive, style_negative = english_style(style)
+            positive_parts.append(style_positive)
+            negative_parts.append(", ".join(preset.negative))
+            negative_parts.append(style_negative)
+        else:
+            negative_parts.append(", ".join(preset.negative))
+        positive_parts.append(user_prompt)
+        prompt = ", ".join(
+            part.strip(" ,") for part in positive_parts if part and part.strip(" ,")
+        )
+        seen: list[str] = []
+        for part in negative_parts:
+            for token in (part or "").split(","):
+                token = token.strip()
+                if token and token.lower() not in {x.lower() for x in seen}:
+                    seen.append(token)
+        negative = ", ".join(seen)
+        if negative and negative_as_hint:
+            prompt = f"{prompt}, avoid: {negative}" if prompt else f"avoid: {negative}"
+        return prompt, negative
     if not include_style:
         return user_prompt, ""
     prompt = join_parts([style.prefix, user_prompt, style.suffix])

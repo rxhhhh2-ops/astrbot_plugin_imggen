@@ -749,6 +749,7 @@
       settings.active_uid = data.active_uid || uid;
       settings.active_model = data.active_model || {};
       settings.models = data.models || settings.models || [];
+      settings.model_preset = data.model_preset || null;
       renderModelList(settings);
       await loadState();
       toast("已切换模型：" + modelLabel(settings.active_model || {}), "ok");
@@ -771,6 +772,12 @@
     $("active-model-hint").textContent = active && active.model
       ? "当前全局模型：" + modelLabel(active) + "（" + (active.kind || "") + "）"
       : "还没有模型，请先在下方添加提供商和模型。";
+    var preset = data.model_preset;
+    $("model-preset-hint").textContent = preset
+      ? "自动附加（" + preset.name + "）正面：" +
+        (preset.positive || []).join(", ") + " ｜ 负面：" +
+        (preset.negative || []).join(", ")
+      : "当前模型不会自动附加额外正/负面词。";
     if (!models.length) {
       box.innerHTML = '<div class="empty">暂无模型。先在下方「模型提供商」里新增提供商并填写模型列表。</div>';
       return;
@@ -902,6 +909,7 @@
     if (data.models) settings.models = data.models;
     if (data.active_uid) settings.active_uid = data.active_uid;
     if (data.active_model) settings.active_model = data.active_model;
+    if ("model_preset" in data) settings.model_preset = data.model_preset;
     renderModelList(settings);
     renderProviders(settings);
   }
