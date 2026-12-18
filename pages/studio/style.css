@@ -575,3 +575,14 @@ input[type="file"]:hover { border-color: var(--primary); }
   background: var(--bg-soft);
 }
 .provider-editor h4 { margin: 0 0 10px; font-size: 13px; }
+
+/* ---------- 历史分页 ---------- */
+.history-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.history-pager-actions { display: flex; gap: 6px; }

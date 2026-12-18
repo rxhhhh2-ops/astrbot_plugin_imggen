@@ -114,7 +114,7 @@ except ImportError:  # 作为顶层模块加载（测试/独立运行）
     from core.styles import BUILTIN_STYLES, Style, StyleBook  # type: ignore
 
 PLUGIN_NAME = "astrbot_plugin_imggen"
-PLUGIN_VERSION = "2.2.0"
+PLUGIN_VERSION = "2.3.0"
 COMMAND_NAMES = ("画", "绘画", "画图", "生图", "draw", "imagine", "绘制")
 STYLE_COMMAND_NAMES = ("画风", "风格", "画风列表")
 STATUS_COMMAND_NAMES = ("画状态", "生图状态", "绘图状态")
@@ -1865,7 +1865,7 @@ class ImageGenPlugin(Star):
                 pass
             return ""
 
-    def _list_recent_images(self, limit: int = 12) -> list[dict]:
+    def _image_records(self) -> list[tuple[float, Path, int]]:
         store = self._store
         if store is None or not store.root.exists():
             return []
@@ -1879,8 +1879,17 @@ class ImageGenPlugin(Star):
                 continue
             records.append((stat.st_mtime, path, stat.st_size))
         records.sort(key=lambda item: item[0], reverse=True)
+        return records
+
+    def _list_recent_images(self, limit: int = 12, offset: int = 0) -> list[dict]:
+        store = self._store
+        if store is None:
+            return []
+        records = self._image_records()
         items = []
-        for mtime, path, size in records[:limit]:
+        for mtime, path, size in records[
+            max(0, offset) : max(0, offset) + max(0, limit)
+        ]:
             meta = store.read_meta(path)
             items.append(
                 {
@@ -1902,6 +1911,9 @@ class ImageGenPlugin(Star):
                 }
             )
         return items
+
+    def _count_images(self) -> int:
+        return len(self._image_records())
 
     def _history_meta(
         self,
@@ -2662,9 +2674,19 @@ class ImageGenPlugin(Star):
     async def api_history(self):
         try:
             self._ensure()
-            limit = self._query_int("limit", 12, 1, 30)
-            items = await asyncio.to_thread(self._list_recent_images, limit)
-            return self._web_ok({"items": items})
+            limit = self._query_int("limit", 60, 1, 200)
+            offset = self._query_int("offset", 0, 0, 10_000_000)
+            items = await asyncio.to_thread(self._list_recent_images, limit, offset)
+            total = await asyncio.to_thread(self._count_images)
+            return self._web_ok(
+                {
+                    "items": items,
+                    "total": total,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": offset + len(items) < total,
+                }
+            )
         except Exception as exc:  # noqa: BLE001
             logger.error(f"[imggen] 历史读取失败：{exc!r}")
             return self._web_err("历史读取失败，请查看日志")

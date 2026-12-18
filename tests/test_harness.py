@@ -27,6 +27,8 @@ from astrbot.api.event import AstrMessageEvent  # noqa: E402
 from astrbot.api.message_components import Image as FakeImage, Plain as FakePlain  # noqa: E402
 from astrbot.api.star import Context  # noqa: E402
 from core.providers.mock import render_placeholder  # noqa: E402
+from core.store import ImageStore  # noqa: E402
+from astrbot.api.web import request as fake_web_request  # noqa: E402
 
 REF_PNG = render_placeholder(32, 32, "reference")
 
@@ -886,6 +888,31 @@ async def main():
 
     plugin._json_body = delete_mock2
     await plugin.api_delete_provider()
+
+    print("== 历史分页 ==")
+    hist_plugin = make_plugin()
+    hist_plugin._ensure()
+    hist_plugin._store = ImageStore(
+        tempfile.mkdtemp(prefix="imggen_history_page_"), keep_days=0, max_files=100
+    )
+    for _ in range(5):
+        hist_plugin._store.save(REF_PNG)
+    check(hist_plugin._count_images() == 5, "历史图片总数统计正确")
+    page1 = await asyncio.to_thread(hist_plugin._list_recent_images, 2, 0)
+    page2 = await asyncio.to_thread(hist_plugin._list_recent_images, 2, 2)
+    check(len(page1) == 2 and len(page2) == 2, "历史列表支持 limit/offset 分页")
+    fake_web_request.query.data = {"limit": "2", "offset": "2"}
+    page_res = await hist_plugin.api_history()
+    fake_web_request.query.data = {}
+    page_data = page_res.get("data", {})
+    check(
+        page_res.get("status") == "ok"
+        and page_data.get("total") == 5
+        and page_data.get("has_more") is True
+        and len(page_data.get("items", [])) == 2,
+        "history 接口返回总数与 has_more",
+    )
+    await hist_plugin.terminate()
 
     print("== 风格管理 ==")
     style_res = await plugin.api_style_list()

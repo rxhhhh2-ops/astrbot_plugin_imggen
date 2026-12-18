@@ -3,7 +3,12 @@
 
   var bridge = window.AstrBotPluginView || window.AstrBotPluginPage || null;
   var $ = function (id) { return document.getElementById(id); };
-  var state = { data: null, settings: null, reference: null, busy: false, stylesById: {}, stylesAdmin: [], styleEditingId: "" };
+  var state = {
+    data: null, settings: null, reference: null, busy: false,
+    stylesById: {}, stylesAdmin: [], styleEditingId: "",
+    historyItems: [], historyTotal: 0, historyOffset: 0,
+    historyHasMore: false, historyLoading: false
+  };
   var thumbQueue = [];
   var thumbActive = 0;
   var MAX_REFERENCE_BYTES = 10 * 1024 * 1024;
@@ -268,52 +273,76 @@
     generate();
   }
 
-  function renderHistory(items) {
+  function historyCard(item) {
+    var card = el("div", "history-card");
+    card.setAttribute("role", "button");
+    card.tabIndex = 0;
+    card.title = item.name;
+    var holder = el("div", "thumb-loading", "加载中…");
+    var meta = el("div", "history-meta");
+    meta.appendChild(el("span", "", item.time || ""));
+    if (item.style) meta.appendChild(el("span", "", item.style));
+    meta.appendChild(el("span", "", fmtBytes(item.size)));
+    card.appendChild(holder);
+    card.appendChild(meta);
+    card.addEventListener("click", function () {
+      downloadImage(item);
+    });
+    if (item.has_meta && (item.prompt || item.final_prompt)) {
+      var actions = el("div", "history-actions");
+      var reuse = el("button", "btn ghost small", "改参数");
+      reuse.type = "button";
+      reuse.addEventListener("click", function (event) {
+        event.stopPropagation();
+        applyHistory(item);
+      });
+      if (!item.edited) {
+        var redraw = el("button", "btn primary small", "重绘");
+        redraw.type = "button";
+        redraw.addEventListener("click", function (event) {
+          event.stopPropagation();
+          redrawHistory(item);
+        });
+        actions.appendChild(redraw);
+      }
+      actions.appendChild(reuse);
+      card.appendChild(actions);
+    }
+    return { card: card, holder: holder };
+  }
+
+  function updateHistoryPager() {
+    var pager = $("history-pager");
+    var total = Number(state.historyTotal || 0);
+    var shown = state.historyItems.length;
+    if (!total) {
+      pager.classList.add("hidden");
+      return;
+    }
+    pager.classList.remove("hidden");
+    $("history-count").textContent =
+      "已显示 " + shown + " / " + total + " 张" +
+      (state.historyHasMore ? "（还有更多）" : "（已全部加载）");
+    $("btn-history-more").disabled = state.historyLoading || !state.historyHasMore;
+    $("btn-history-all").disabled = state.historyLoading || !state.historyHasMore;
+  }
+
+  function renderHistory() {
     var box = $("history");
     box.innerHTML = "";
     thumbQueue = [];
-    if (!items || !items.length) {
+    var items = state.historyItems || [];
+    if (!items.length) {
       box.innerHTML = '<div class="empty">还没有历史图片。</div>';
+      updateHistoryPager();
       return;
     }
     items.forEach(function (item) {
-      var card = el("div", "history-card");
-      card.setAttribute("role", "button");
-      card.tabIndex = 0;
-      card.title = item.name;
-      var holder = el("div", "thumb-loading", "加载中…");
-      var meta = el("div", "history-meta");
-      meta.appendChild(el("span", "", item.time || ""));
-      if (item.style) meta.appendChild(el("span", "", item.style));
-      meta.appendChild(el("span", "", fmtBytes(item.size)));
-      card.appendChild(holder);
-      card.appendChild(meta);
-      card.addEventListener("click", function () {
-        downloadImage(item);
-      });
-      if (item.has_meta && (item.prompt || item.final_prompt)) {
-        var actions = el("div", "history-actions");
-        var reuse = el("button", "btn ghost small", "改参数");
-        reuse.type = "button";
-        reuse.addEventListener("click", function (event) {
-          event.stopPropagation();
-          applyHistory(item);
-        });
-        if (!item.edited) {
-          var redraw = el("button", "btn primary small", "重绘");
-          redraw.type = "button";
-          redraw.addEventListener("click", function (event) {
-            event.stopPropagation();
-            redrawHistory(item);
-          });
-          actions.appendChild(redraw);
-        }
-        actions.appendChild(reuse);
-        card.appendChild(actions);
-      }
-      box.appendChild(card);
-      thumbQueue.push({ item: item, holder: holder });
+      var built = historyCard(item);
+      box.appendChild(built.card);
+      thumbQueue.push({ item: item, holder: built.holder });
     });
+    updateHistoryPager();
     pumpThumbs();
   }
 
@@ -645,16 +674,56 @@
     if (hasPreferred) ratio.value = preferred;
 
     $("show-prompt").checked = Boolean(settings.show_prompt);
-    if (state.data.history) renderHistory(state.data.history);
   }
 
-  async function loadHistory() {
+  async function loadHistory(reset) {
+    if (state.historyLoading) return;
+    if (reset === undefined) reset = true;
+    if (reset) {
+      state.historyItems = [];
+      state.historyOffset = 0;
+      state.historyTotal = 0;
+      state.historyHasMore = false;
+      $("history").innerHTML = '<div class="empty">加载中…</div>';
+    } else if (!state.historyHasMore) {
+      return;
+    }
+    state.historyLoading = true;
+    updateHistoryPager();
     try {
-      var data = await apiGet("history", { limit: 12 });
-      renderHistory(data.items || []);
+      var data = await apiGet("history", {
+        limit: 60,
+        offset: reset ? 0 : state.historyOffset
+      });
+      var items = data.items || [];
+      if (reset) {
+        state.historyItems = items;
+      } else {
+        state.historyItems = state.historyItems.concat(items);
+      }
+      state.historyOffset = (Number(data.offset) || 0) + items.length;
+      state.historyTotal = Number(data.total) || state.historyItems.length;
+      state.historyHasMore = Boolean(data.has_more);
+      renderHistory();
     } catch (err) {
-      $("history").innerHTML =
-        '<div class="empty">历史加载失败：' + escapeHtml(err.message || err) + "</div>";
+      if (!state.historyItems.length) {
+        $("history").innerHTML =
+          '<div class="empty">历史加载失败：' + escapeHtml(err.message || err) + "</div>";
+      } else {
+        toast("历史加载失败：" + (err.message || err), "error", 7000);
+      }
+    } finally {
+      state.historyLoading = false;
+      updateHistoryPager();
+    }
+  }
+
+  async function loadAllHistory() {
+    if (state.historyLoading) return;
+    var guard = 0;
+    while (state.historyHasMore && guard < 200) {
+      await loadHistory(false);
+      guard += 1;
     }
   }
 
@@ -1205,7 +1274,9 @@
     });
     $("btn-reload").addEventListener("click", reloadConfig);
     $("btn-cleanup").addEventListener("click", cleanup);
-    $("btn-history").addEventListener("click", loadHistory);
+    $("btn-history").addEventListener("click", function () { loadHistory(true); });
+    $("btn-history-more").addEventListener("click", function () { loadHistory(false); });
+    $("btn-history-all").addEventListener("click", loadAllHistory);
     $("style").addEventListener("change", updateStyleHint);
     $("reference").addEventListener("change", function () {
       setReferenceFile(this.files && this.files[0]);

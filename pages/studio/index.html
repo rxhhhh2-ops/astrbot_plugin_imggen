@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>绘影生图 · 工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8E%A8%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="style.css?v=2.2.0" />
+  <link rel="stylesheet" href="style.css?v=2.3.0" />
 </head>
 <body>
   <div class="app">
@@ -106,6 +106,13 @@
           <button id="btn-history" class="btn ghost small" type="button">刷新</button>
         </div>
         <div id="history" class="grid history"></div>
+        <div id="history-pager" class="history-pager hidden">
+          <span id="history-count" class="field-hint"></span>
+          <div class="history-pager-actions">
+            <button id="btn-history-more" class="btn ghost small" type="button">加载更多</button>
+            <button id="btn-history-all" class="btn ghost small" type="button">加载全部</button>
+          </div>
+        </div>
         <p class="footnote">历史图片按保留策略自动清理；点击卡片可下载原图。</p>
       </section>
     </main>
@@ -334,6 +341,6 @@
   <div id="toast" class="toast hidden" role="status"></div>
 
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="app.js?v=2.2.0"></script>
+  <script src="app.js?v=2.3.0"></script>
 </body>
 </html>
